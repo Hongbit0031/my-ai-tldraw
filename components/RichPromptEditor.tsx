@@ -300,13 +300,5 @@ function editorStyles(): string {
     padding: 0;
 }
 
-.rich-prompt-editor::-webkit-scrollbar {
-    width: 3px;
-}
-
-.rich-prompt-editor::-webkit-scrollbar-thumb {
-    background: var(--prompt-editor-scrollbar, #e5e7eb);
-    border-radius: 2px;
-}
 `;
 }

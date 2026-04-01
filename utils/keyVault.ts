@@ -4,7 +4,13 @@
  * 密钥派生自一个随机生成的设备指纹，存储在 sessionStorage 或 localStorage。
  */
 
-const VAULT_STORAGE_KEY = 'userApiKeys.v1.vault';
+import { appStore } from './localforageStore';
+
+const LEGACY_LOCAL_VAULT_KEY = 'userApiKeys.v1.vault';
+const LEGACY_PLAIN_KEY = 'userApiKeys.v1';
+
+// New default vault location (IndexedDB via localforage)
+export const DEFAULT_IDB_VAULT_KEY = 'making.providerKeys.v1.vault';
 const VAULT_SALT_KEY = 'vault.salt';
 const ENCODER = new TextEncoder();
 const DECODER = new TextDecoder();
@@ -72,61 +78,99 @@ export async function decryptKeys<T = unknown>(encoded: string): Promise<T | nul
 }
 
 /**
- * 持久化 API Key（加密后写入 localStorage）。
- * 同时保留一份明文副本在 sessionStorage 用于快速读取，
- * sessionStorage 在浏览器关闭后自动清除。
+ * 保存加密 vault 到 IndexedDB（localforage）。
  */
-export async function saveKeysEncrypted(keys: unknown): Promise<void> {
-    const encrypted = await encryptKeys(keys);
-    localStorage.setItem(VAULT_STORAGE_KEY, encrypted);
+export async function saveVaultEncrypted(storageKey: string, data: unknown): Promise<void> {
+    const encrypted = await encryptKeys(data);
+    await appStore.setItem(storageKey, encrypted);
 }
 
 /**
- * 读取并解密 API Key。
- * 优先尝试加密格式，如果失败则尝试旧的明文格式做兼容迁移。
+ * 从 IndexedDB 读取并解密 vault；可选从 localStorage 兼容迁移。
  */
-export async function loadKeysDecrypted<T = unknown>(): Promise<T | null> {
-    // 尝试加密格式
-    const vault = localStorage.getItem(VAULT_STORAGE_KEY);
+export async function loadVaultDecrypted<T = unknown>(
+    storageKey: string,
+    legacyLocalStorageKey?: string,
+): Promise<{ data: T | null; migratedFromLegacy: boolean }> {
+    const vault = await appStore.getItem<string>(storageKey);
     if (vault) {
         const result = await decryptKeys<T>(vault);
-        if (result !== null) return result;
+        if (result !== null) return { data: result, migratedFromLegacy: false };
     }
-    // Fallback: 读取旧的明文格式
-    const legacy = localStorage.getItem('userApiKeys.v1');
-    if (legacy) {
-        try {
-            return JSON.parse(legacy) as T;
-        } catch {
-            return null;
+
+    if (legacyLocalStorageKey) {
+        const legacy = localStorage.getItem(legacyLocalStorageKey);
+        if (legacy) {
+            const decrypted = await decryptKeys<T>(legacy);
+            if (decrypted !== null) {
+                await saveVaultEncrypted(storageKey, decrypted);
+                localStorage.removeItem(legacyLocalStorageKey);
+                return { data: decrypted, migratedFromLegacy: true };
+            }
         }
     }
-    return null;
+
+    return { data: null, migratedFromLegacy: false };
 }
 
 /**
- * 清除所有 API Key 数据（用于退出时清除）。
+ * 清除 vault（IndexedDB）与 legacy localStorage 项。
  */
+export async function clearVaultData(storageKey: string, legacyLocalStorageKey?: string): Promise<void> {
+    await appStore.removeItem(storageKey);
+    if (legacyLocalStorageKey) localStorage.removeItem(legacyLocalStorageKey);
+}
+
+/**
+ * 迁移 legacy localStorage vault 到 IndexedDB vault。
+ */
+export async function migrateLegacyLocalStorageVaultToIDB(
+    storageKey: string,
+    legacyLocalStorageKey: string,
+): Promise<void> {
+    const legacy = localStorage.getItem(legacyLocalStorageKey);
+    if (!legacy) return;
+    const decrypted = await decryptKeys(legacy);
+    if (decrypted !== null) {
+        await saveVaultEncrypted(storageKey, decrypted);
+    }
+    localStorage.removeItem(legacyLocalStorageKey);
+}
+
+// ────────────────────────────────────────────────────────────────
+// Back-compat exports (used by legacy code paths; will be removed)
+// ────────────────────────────────────────────────────────────────
+export async function saveKeysEncrypted(keys: unknown): Promise<void> {
+    await saveVaultEncrypted(DEFAULT_IDB_VAULT_KEY, keys);
+}
+
+export async function loadKeysDecrypted<T = unknown>(): Promise<T | null> {
+    const { data } = await loadVaultDecrypted<T>(DEFAULT_IDB_VAULT_KEY, LEGACY_LOCAL_VAULT_KEY);
+    if (data !== null) return data;
+    const legacyPlain = localStorage.getItem(LEGACY_PLAIN_KEY);
+    if (!legacyPlain) return null;
+    try {
+        return JSON.parse(legacyPlain) as T;
+    } catch {
+        return null;
+    }
+}
+
 export function clearAllKeyData(): void {
-    localStorage.removeItem(VAULT_STORAGE_KEY);
-    localStorage.removeItem('userApiKeys.v1');
+    void clearVaultData(DEFAULT_IDB_VAULT_KEY, LEGACY_LOCAL_VAULT_KEY);
+    localStorage.removeItem(LEGACY_PLAIN_KEY);
     localStorage.removeItem(VAULT_SALT_KEY);
 }
 
-/**
- * 迁移旧的明文存储到加密存储，并删除旧条目。
- */
 export async function migrateLegacyKeys(): Promise<void> {
-    const legacy = localStorage.getItem('userApiKeys.v1');
-    if (!legacy) return;
+    await migrateLegacyLocalStorageVaultToIDB(DEFAULT_IDB_VAULT_KEY, LEGACY_LOCAL_VAULT_KEY);
+    const legacyPlain = localStorage.getItem(LEGACY_PLAIN_KEY);
+    if (!legacyPlain) return;
     try {
-        const parsed = JSON.parse(legacy);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-            await saveKeysEncrypted(parsed);
-        }
-        localStorage.removeItem('userApiKeys.v1');
+        const parsed = JSON.parse(legacyPlain);
+        await saveVaultEncrypted(DEFAULT_IDB_VAULT_KEY, parsed);
+        localStorage.removeItem(LEGACY_PLAIN_KEY);
     } catch {
-        // 旧数据损坏，直接删除
-        localStorage.removeItem('userApiKeys.v1');
+        localStorage.removeItem(LEGACY_PLAIN_KEY);
     }
 }

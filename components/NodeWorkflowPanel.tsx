@@ -269,18 +269,6 @@ export const NodeWorkflowPanel: React.FC<NodeWorkflowPanelProps> = ({
       store.createGroupFromSelection();
     } else if (action === 'cut') {
       store.cutSelection();
-    } else if (action === 'align-left') {
-      store.alignSelectedNodes('left');
-    } else if (action === 'align-center') {
-      store.alignSelectedNodes('center');
-    } else if (action === 'align-right') {
-      store.alignSelectedNodes('right');
-    } else if (action === 'align-top') {
-      store.alignSelectedNodes('top');
-    } else if (action === 'align-middle') {
-      store.alignSelectedNodes('middle');
-    } else if (action === 'align-bottom') {
-      store.alignSelectedNodes('bottom');
     } else if (action === 'dist-h') {
       store.distributeSelectedNodes('horizontal');
     } else if (action === 'dist-v') {
@@ -477,22 +465,6 @@ export const NodeWorkflowPanel: React.FC<NodeWorkflowPanelProps> = ({
           title="Paste (Ctrl/Cmd+V)"
         >
           Paste
-        </button>
-        <button
-          onClick={() => store.alignSelectedNodes('left')}
-          disabled={store.selectedNodeIds.length < 2}
-          className="rounded-md border border-white/15 bg-white/5 px-2 py-1.5 text-xs hover:bg-white/10 disabled:opacity-45"
-          title="Align Left"
-        >
-          Align L
-        </button>
-        <button
-          onClick={() => store.alignSelectedNodes('top')}
-          disabled={store.selectedNodeIds.length < 2}
-          className="rounded-md border border-white/15 bg-white/5 px-2 py-1.5 text-xs hover:bg-white/10 disabled:opacity-45"
-          title="Align Top"
-        >
-          Align T
         </button>
         <button
           onClick={() => store.distributeSelectedNodes('horizontal')}
@@ -949,10 +921,6 @@ export const NodeWorkflowPanel: React.FC<NodeWorkflowPanelProps> = ({
           <div className="mb-3 space-y-2 rounded border border-white/10 bg-white/5 p-2 text-xs">
             <div className="text-white/80">Selected nodes: {store.selectedNodeIds.length}</div>
             <div className="flex flex-wrap gap-2">
-              <button className="rounded bg-white/10 px-2 py-1 hover:bg-white/20" onClick={() => store.alignSelectedNodes('left')}>Align L</button>
-              <button className="rounded bg-white/10 px-2 py-1 hover:bg-white/20" onClick={() => store.alignSelectedNodes('center')}>Align C</button>
-              <button className="rounded bg-white/10 px-2 py-1 hover:bg-white/20" onClick={() => store.alignSelectedNodes('top')}>Align T</button>
-              <button className="rounded bg-white/10 px-2 py-1 hover:bg-white/20" onClick={() => store.alignSelectedNodes('middle')}>Align M</button>
               <button
                 className="rounded bg-white/10 px-2 py-1 hover:bg-white/20 disabled:opacity-45"
                 disabled={store.selectedNodeIds.length < 3}
@@ -1017,8 +985,6 @@ export const NodeWorkflowPanel: React.FC<NodeWorkflowPanelProps> = ({
               <button className="w-full rounded px-3 py-1.5 text-left text-xs hover:bg-white/10 disabled:opacity-45" disabled={!store.canPaste} onClick={() => runContextAction('paste')}>Paste</button>
               <button className="w-full rounded px-3 py-1.5 text-left text-xs hover:bg-white/10 disabled:opacity-45" disabled={store.selectedNodeIds.length === 0} onClick={() => runContextAction('cut')}>Cut Selection</button>
               <button className="w-full rounded px-3 py-1.5 text-left text-xs hover:bg-white/10 disabled:opacity-45" disabled={store.selectedNodeIds.length < 2} onClick={() => runContextAction('group-selected')}>Group Selection</button>
-              <button className="w-full rounded px-3 py-1.5 text-left text-xs hover:bg-white/10 disabled:opacity-45" disabled={store.selectedNodeIds.length < 2} onClick={() => runContextAction('align-left')}>Align Left</button>
-              <button className="w-full rounded px-3 py-1.5 text-left text-xs hover:bg-white/10 disabled:opacity-45" disabled={store.selectedNodeIds.length < 2} onClick={() => runContextAction('align-top')}>Align Top</button>
               <button className="w-full rounded px-3 py-1.5 text-left text-xs hover:bg-white/10 disabled:opacity-45" disabled={store.selectedNodeIds.length < 3} onClick={() => runContextAction('dist-h')}>Distribute Horizontal</button>
               <button className="w-full rounded px-3 py-1.5 text-left text-xs hover:bg-white/10 disabled:opacity-45" disabled={store.selectedNodeIds.length < 3} onClick={() => runContextAction('dist-v')}>Distribute Vertical</button>
               <button className="w-full rounded px-3 py-1.5 text-left text-xs hover:bg-white/10" onClick={() => runContextAction('fit')}>Fit View</button>
@@ -1056,4 +1022,3 @@ export const NodeWorkflowPanel: React.FC<NodeWorkflowPanelProps> = ({
     </div>
   );
 };
-

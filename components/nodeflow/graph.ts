@@ -14,8 +14,7 @@ const NODE_HEADER = 34;
 const PORT_TOP = 56;
 const PORT_GAP = 24;
 
-export const makeId = (prefix: string) =>
-  `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+export const makeId = (prefix: string) => `${prefix}_${crypto.randomUUID()}`;
 
 export function snapToGrid(value: number): number {
   return Math.round(value / GRID_SIZE) * GRID_SIZE;

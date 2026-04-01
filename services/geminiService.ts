@@ -39,6 +39,8 @@ let runtimeConfig: {
   imageModel?: string;
   textToImageModel?: string;
   videoModel?: string;
+  imageAspectRatio?: string;
+  imageSize?: '512' | '1K' | '2K' | '4K';
 } = {};
 
 export function setGeminiRuntimeConfig(config: {
@@ -49,6 +51,8 @@ export function setGeminiRuntimeConfig(config: {
   imageModel?: string;
   textToImageModel?: string;
   videoModel?: string;
+  imageAspectRatio?: string;
+  imageSize?: '512' | '1K' | '2K' | '4K';
 }) {
   runtimeConfig = { ...runtimeConfig, ...config };
 }
@@ -249,6 +253,9 @@ export async function editImage(
 
   try {
     const ai = getClient("image");
+    const allowImageSize =
+      (runtimeConfig.imageModel && runtimeConfig.imageModel.startsWith('gemini-3')) ||
+      (runtimeConfig.textToImageModel && runtimeConfig.textToImageModel.startsWith('gemini-3'));
     // 步骤5：调用 Gemini API
     const response: GenerateContentResponse = await ai.models.generateContent({
       model: runtimeConfig.imageModel || 'gemini-2.5-flash-image-preview',  // 使用 Gemini 2.5 Flash 图像模型
@@ -257,6 +264,10 @@ export async function editImage(
       },
       config: {
         responseModalities: [Modality.IMAGE, Modality.TEXT],  // 请求返回图片和文本
+        imageConfig: {
+          aspectRatio: runtimeConfig.imageAspectRatio || '1:1',
+          ...(allowImageSize && runtimeConfig.imageSize ? { imageSize: runtimeConfig.imageSize } : {}),
+        },
       },
     });
 
@@ -343,29 +354,70 @@ export async function editImage(
 export async function generateImageFromText(prompt: string): Promise<{ newImageBase64: string | null; newImageMimeType: string | null; textResponse: string | null; }> {
   try {
     const ai = getClient("image");
-    const response = await ai.models.generateImages({
-        model: runtimeConfig.textToImageModel || 'imagen-4.0-generate-001',  // 使用 Imagen 4.0 模型
-        prompt: prompt,
-        config: {
-          numberOfImages: 1,              // 生成1张图片
-          outputMimeType: 'image/png',    // PNG 格式
+    const model = runtimeConfig.textToImageModel || 'imagen-4.0-generate-001';
+    const isImagen = model.startsWith('imagen');
+
+    if (isImagen) {
+      const response = await ai.models.generateImages({
+          model,
+          prompt,
+          config: {
+            numberOfImages: 1,              // 生成1张图片
+            outputMimeType: 'image/png',    // PNG 格式
+          },
+      });
+
+      if (response.generatedImages && response.generatedImages.length > 0) {
+        const image = response.generatedImages[0];
+        return {
+          newImageBase64: image.image.imageBytes,
+          newImageMimeType: 'image/png',
+          textResponse: null
+        };
+      } else {
+        return {
+          newImageBase64: null,
+          newImageMimeType: null,
+          textResponse: "The AI did not generate an image. Please try a different prompt."
+        };
+      }
+    }
+
+    // Gemini 图像模型：使用 generateContent + imageConfig 以支持画幅/分辨率
+    const allowImageSize =
+      (runtimeConfig.imageModel && runtimeConfig.imageModel.startsWith('gemini-3')) ||
+      (runtimeConfig.textToImageModel && runtimeConfig.textToImageModel.startsWith('gemini-3'));
+
+    const response: GenerateContentResponse = await ai.models.generateContent({
+      model,
+      contents: { parts: [{ text: prompt }] },
+      config: {
+        responseModalities: [Modality.IMAGE, Modality.TEXT],
+        imageConfig: {
+          aspectRatio: runtimeConfig.imageAspectRatio || '1:1',
+          ...(allowImageSize && runtimeConfig.imageSize ? { imageSize: runtimeConfig.imageSize } : {}),
         },
+      },
     });
 
-    if (response.generatedImages && response.generatedImages.length > 0) {
-      const image = response.generatedImages[0];
-      return {
-        newImageBase64: image.image.imageBytes,
-        newImageMimeType: 'image/png',
-        textResponse: null
-      };
-    } else {
-      return {
-        newImageBase64: null,
-        newImageMimeType: null,
-        textResponse: "The AI did not generate an image. Please try a different prompt."
-      };
+    if (response.candidates && response.candidates.length > 0 && response.candidates[0].content) {
+      for (const part of response.candidates[0].content.parts) {
+        if (part.inlineData) {
+          return {
+            newImageBase64: part.inlineData.data,
+            newImageMimeType: part.inlineData.mimeType,
+            textResponse: null,
+          };
+        }
+      }
     }
+
+    return {
+      newImageBase64: null,
+      newImageMimeType: null,
+      textResponse: "The AI did not generate an image. Please try a different prompt."
+    };
+
   } catch (error) {
     console.error("Error calling Gemini API for text-to-image:", error);
     if (error instanceof Error) {

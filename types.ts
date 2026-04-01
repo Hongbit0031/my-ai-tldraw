@@ -38,6 +38,17 @@ export interface VideoElement extends CanvasElementBase {
   mimeType: string;
 }
 
+export interface GenerationNodeElement extends CanvasElementBase {
+  type: 'generationNode';
+  width: number;
+  height: number;
+  prompt: string;
+  progress: number;
+  status: 'running' | 'failed';
+  message?: string;
+  createdAt: number;
+}
+
 export interface PathElement extends CanvasElementBase {
   type: 'path';
   points: Point[];
@@ -88,7 +99,7 @@ export interface GroupElement extends CanvasElementBase {
 }
 
 
-export type Element = ImageElement | PathElement | ShapeElement | TextElement | ArrowElement | LineElement | GroupElement | VideoElement;
+export type Element = ImageElement | PathElement | ShapeElement | TextElement | ArrowElement | LineElement | GroupElement | VideoElement | GenerationNodeElement;
 
 export interface UserEffect {
   id: string;
@@ -142,6 +153,30 @@ export interface GenerationHistoryItem {
 export type ThemeMode = 'light' | 'dark' | 'system';
 export type AIProvider = 'openai' | 'anthropic' | 'google' | 'stability' | 'qwen' | 'banana' | 'custom';
 export type AICapability = 'text' | 'image' | 'video' | 'agent';
+
+export interface ProviderModelOption {
+  id: string;
+  name: string;
+}
+
+/**
+ * ProviderProfile — 统一的 Provider / Key / Model 配置实体
+ * - `apiKey` 仅用于内存；持久化时会被拆分到加密 vault
+ */
+export interface ProviderProfile {
+  id: string;
+  provider: AIProvider;
+  capabilities: AICapability[];
+  apiKey: string;
+  baseUrl?: string;
+  name?: string;
+  modelsByCapability: Partial<Record<AICapability, ProviderModelOption[]>>;
+  defaultModelByCapability: Partial<Record<AICapability, string>>;
+  extraConfig?: Record<string, string>;
+  statusByCapability?: Partial<Record<AICapability, 'unknown' | 'ok' | 'error'>>;
+  createdAt: number;
+  updatedAt: number;
+}
 
 export interface UserApiKey {
   id: string;

@@ -115,7 +115,7 @@ const ToolGroupButton: React.FC<{
     );
 };
 
-export const Toolbar: React.FC<ToolbarProps> = ({
+export const Toolbar = React.memo(function Toolbar({
     t,
     theme,
     compactScale,
@@ -140,7 +140,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
     isLayerPanelExpanded = false,
     onLeftChange,
     onHeightChange,
-}) => {
+}: ToolbarProps) {
     const fileInputRef = useRef<HTMLInputElement>(null);
     const leftPosition = isLayerPanelExpanded ? leftOpen : leftClosed;
     const isDark = theme === 'dark';
@@ -383,4 +383,4 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             />
         </div>
     );
-};
+});

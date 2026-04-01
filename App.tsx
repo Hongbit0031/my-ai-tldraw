@@ -4,74 +4,79 @@
 
 
 
-import React, { useState, useRef, useCallback, useEffect, useMemo } from 'react';
+import React, { useState, useRef, useCallback, useEffect, useMemo, useDeferredValue } from 'react';
 import { Toolbar } from './components/Toolbar';
-import { PromptBar } from './components/PromptBar';
 import { Loader } from './components/Loader';
 import { CanvasSettings } from './components/CanvasSettings';
 import { WorkspaceSidebar } from './components/WorkspaceSidebar';
-import type { Tool, Point, Element, ImageElement, PathElement, ShapeElement, TextElement, ArrowElement, UserEffect, LineElement, WheelAction, GroupElement, Board, VideoElement, AssetLibrary, AssetCategory, AssetItem, UserApiKey, ModelPreference, AIProvider, AICapability, PromptEnhanceMode, CharacterLockProfile, GenerationHistoryItem, ThemeMode, ChatAttachment } from './types';
+import type { Tool, Point, Element, ImageElement, PathElement, ShapeElement, TextElement, ArrowElement, LineElement, GroupElement, Board, VideoElement, GenerationNodeElement, AssetLibrary, AssetCategory, AssetItem, GenerationHistoryItem, ChatAttachment, CharacterLockProfile, UserEffect } from './types';
 import { AssetLibraryPanel } from './components/AssetLibraryPanel';
 import { InspirationPanel } from './components/InspirationPanel';
 import { RightPanel } from './components/RightPanel';
 import { AssetAddModal } from './components/AssetAddModal';
-import { loadAssetLibrary, addAsset, removeAsset, renameAsset } from './utils/assetStorage';
-import { loadGenerationHistory, addGenerationHistoryItem } from './utils/generationHistory';
-import { editImage, generateImageFromText, generateVideo, setGeminiRuntimeConfig, enhancePromptWithGemini } from './services/geminiService';
-import { splitImageByBanana, runBananaImageAgent, setBananaRuntimeConfig } from './services/bananaService';
-import { enhancePromptWithProvider, generateImageWithProvider, inferProviderFromModel } from './services/aiGateway';
+import { loadAssetLibrary, addAsset, removeAsset, renameAsset, migrateAssetLibraryFromLocalStorage } from './utils/assetStorage';
+import { loadGenerationHistory, addGenerationHistoryItem, migrateHistoryFromLocalStorage } from './utils/generationHistory';
+import {
+    migrateBoardsFromLocalStorage,
+    loadBoards as loadBoardsFromDB,
+    saveBoards as saveBoardsToDB,
+    loadActiveBoardId as loadActiveBoardIdFromDB,
+    saveActiveBoardId as saveActiveBoardIdToDB,
+} from './utils/boardStorage';
+import { editImage, setGeminiRuntimeConfig } from './services/geminiService';
+import { generateImageWithProvider } from './services/aiGateway';
 import { fileToDataUrl } from './utils/fileUtils';
 import { translations } from './translations';
-import { useAPIConfigStore } from './src/store/api-config-store';
-import { saveKeysEncrypted, loadKeysDecrypted, clearAllKeyData, migrateLegacyKeys } from './utils/keyVault';
-import type { APIConfig } from './src/types/api-config';
+import { rasterizeElement, rasterizeElements, rasterizeMask } from './utils/rasterize';
+import { ProviderStoreProvider, useProviderStore } from './src/store/provider-store';
+import { PreferencesStoreProvider, usePreferencesStore } from './src/store/preferences-store';
+import type { PreferencesDispatch } from './src/store/preferences-store';
 import { getCompactChromeMetrics } from './utils/uiScale';
 
-const generateId = () => `id_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+const generateId = crypto.randomUUID;
+const clamp = (val: number, min: number, max: number) => Math.min(max, Math.max(min, val));
+const GENERATION_NODE_GAP = 40;
+const GENERATION_NODE_PROGRESS_START = 6;
+const GENERATION_NODE_PROGRESS_CAP = 92;
+const MIN_ZOOM = 0.02;
+const MAX_ZOOM = 10;
 
-const getElementBounds = (element: Element, allElements: Element[] = []): { x: number; y: number; width: number; height: number } => {
-    if (element.type === 'group') {
-        const children = allElements.filter(el => el.parentId === element.id);
-        if (children.length === 0) {
-            return { x: element.x, y: element.y, width: element.width, height: element.height };
-        }
-        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-        children.forEach(child => {
-            const bounds = getElementBounds(child, allElements);
-            minX = Math.min(minX, bounds.x);
-            minY = Math.min(minY, bounds.y);
-            maxX = Math.max(maxX, bounds.x + bounds.width);
-            maxY = Math.max(maxY, bounds.y + bounds.height);
-        });
-        return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+const RESOLUTION_TO_PX: Record<string, number> = {
+    '512': 512,
+    '1K': 1024,
+    '2K': 2048,
+    '4K': 4096,
+};
+const SNAP_THRESHOLD = 6; // pixels in screen space
+
+// ─── 画布尺寸计算 ─────────────────────────────────────────────────────────────
+
+const getGenerationSizeFromSettings = (aspectRatio: string, resolution: string) => {
+    const base = RESOLUTION_TO_PX[resolution] ?? 1024;
+    const [w, h] = aspectRatio.split(':').map(Number);
+    const ratio = w > 0 && h > 0 ? w / h : 1;
+    if (ratio >= 1) {
+        return { width: base, height: Math.max(1, Math.round(base / ratio)) };
     }
-    if (element.type === 'image' || element.type === 'shape' || element.type === 'text' || element.type === 'video') {
-        return { x: element.x, y: element.y, width: element.width, height: element.height };
-    }
-    if (element.type === 'arrow' || element.type === 'line') {
-        const { points } = element;
-        const minX = Math.min(points[0].x, points[1].x);
-        const maxX = Math.max(points[0].x, points[1].x);
-        const minY = Math.min(points[0].y, points[1].y);
-        const maxY = Math.max(points[0].y, points[1].y);
-        return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
-    }
-    const { points } = element;
-    if (points.length === 0) return { x: 0, y: 0, width: 0, height: 0 };
-    let minX = points[0].x, maxX = points[0].x;
-    let minY = points[0].y, maxY = points[0].y;
-    for (const p of points) {
-        minX = Math.min(minX, p.x);
-        maxX = Math.max(maxX, p.x);
-        minY = Math.min(minY, p.y);
-        maxY = Math.max(maxY, p.y);
-    }
-    return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
-}
+    return { width: Math.max(1, Math.round(base * ratio)), height: base };
+};
+
+// ─── 类型别名 ─────────────────────────────────────────────────────────────────
 
 type Rect = { x: number; y: number; width: number; height: number };
 type Guide = { type: 'v' | 'h'; position: number; start: number; end: number };
-const SNAP_THRESHOLD = 5; // pixels in screen space
+type MouseMoveSnapshot = { clientX: number; clientY: number; shiftKey: boolean };
+type DragSession = {
+    movingElementIds: Set<string>;
+    startPositions: Map<string, { x: number; y: number } | Point[]>;
+};
+type GenerationNodeRuntime = {
+    progress: number;
+    status: 'running' | 'failed';
+    message?: string;
+};
+
+// ─── 几何算法 ────────────────────────────────────────────────────────────────
 
 // Ray-casting algorithm to check if a point is inside a polygon
 const isPointInPolygon = (point: Point, polygon: Point[]): boolean => {
@@ -84,271 +89,6 @@ const isPointInPolygon = (point: Point, polygon: Point[]): boolean => {
         if (intersect) isInside = !isInside;
     }
     return isInside;
-};
-
-const rasterizeElement = (element: Exclude<Element, ImageElement | VideoElement>): Promise<{ href: string; mimeType: 'image/png' }> => {
-    return new Promise((resolve, reject) => {
-        const bounds = getElementBounds(element);
-        if (bounds.width <= 0 || bounds.height <= 0) {
-            return reject(new Error('Cannot rasterize an element with zero or negative dimensions.'));
-        }
-
-        const padding = 10;
-        const svgWidth = bounds.width + padding * 2;
-        const svgHeight = bounds.height + padding * 2;
-        
-        const offsetX = -bounds.x + padding;
-        const offsetY = -bounds.y + padding;
-
-        let elementSvgString = '';
-        
-        switch (element.type) {
-            case 'path': {
-                const pointsWithOffset = element.points.map(p => ({ x: p.x + offsetX, y: p.y + offsetY }));
-                const pathData = pointsWithOffset.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x} ${p.y}`).join(' ');
-                elementSvgString = `<path d="${pathData}" stroke="${element.strokeColor}" stroke-width="${element.strokeWidth}" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="${element.strokeOpacity || 1}" />`;
-                break;
-            }
-            case 'shape': {
-                const shapeProps = `transform="translate(${element.x + offsetX}, ${element.y + offsetY})" fill="${element.fillColor}" stroke="${element.strokeColor}" stroke-width="${element.strokeWidth}"`;
-                if (element.shapeType === 'rectangle') elementSvgString = `<rect width="${element.width}" height="${element.height}" rx="${element.borderRadius || 0}" ry="${element.borderRadius || 0}" ${shapeProps} />`;
-                else if (element.shapeType === 'circle') elementSvgString = `<ellipse cx="${element.width/2}" cy="${element.height/2}" rx="${element.width/2}" ry="${element.height/2}" ${shapeProps} />`;
-                else if (element.shapeType === 'triangle') elementSvgString = `<polygon points="${element.width/2},0 0,${element.height} ${element.width},${element.height}" ${shapeProps} />`;
-                break;
-            }
-            case 'arrow': {
-                 const [start, end] = element.points;
-                 const angle = Math.atan2(end.y - start.y, end.x - start.x);
-                 const headLength = element.strokeWidth * 4;
-
-                 const arrowHeadHeight = headLength * Math.cos(Math.PI / 6);
-                 const lineEnd = {
-                     x: end.x - arrowHeadHeight * Math.cos(angle),
-                     y: end.y - arrowHeadHeight * Math.sin(angle),
-                 };
-
-                 const headPoint1 = { x: end.x - headLength * Math.cos(angle - Math.PI / 6), y: end.y - headLength * Math.sin(angle - Math.PI / 6) };
-                 const headPoint2 = { x: end.x - headLength * Math.cos(angle + Math.PI / 6), y: end.y - headLength * Math.sin(angle + Math.PI / 6) };
-                 elementSvgString = `
-                    <line x1="${start.x + offsetX}" y1="${start.y + offsetY}" x2="${lineEnd.x + offsetX}" y2="${lineEnd.y + offsetY}" stroke="${element.strokeColor}" stroke-width="${element.strokeWidth}" stroke-linecap="round" />
-                    <polygon points="${end.x + offsetX},${end.y + offsetY} ${headPoint1.x + offsetX},${headPoint1.y + offsetY} ${headPoint2.x + offsetX},${headPoint2.y + offsetY}" fill="${element.strokeColor}" />
-                 `;
-                break;
-            }
-            case 'line': {
-                 const [start, end] = element.points;
-                 elementSvgString = `<line x1="${start.x + offsetX}" y1="${start.y + offsetY}" x2="${end.x + offsetX}" y2="${end.y + offsetY}" stroke="${element.strokeColor}" stroke-width="${element.strokeWidth}" stroke-linecap="round" />`;
-                break;
-            }
-            case 'text': {
-                 elementSvgString = `
-                    <foreignObject x="${offsetX}" y="${offsetY}" width="${element.width}" height="${element.height}">
-                        <div xmlns="http://www.w3.org/1999/xhtml" style="font-size: ${element.fontSize}px; color: ${element.fontColor}; width: 100%; height: 100%; word-break: break-word; font-family: sans-serif; padding:0; margin:0; line-height: 1.2;">
-                            ${element.text.replace(/\n/g, '<br />')}
-                        </div>
-                    </foreignObject>
-                 `;
-                 // Note: Text is rasterized from its top-left corner (x,y), not the bounds' corner
-                 elementSvgString = elementSvgString.replace(`x="${offsetX}"`, `x="${element.x + offsetX}"`).replace(`y="${offsetY}"`, `y="${element.y + offsetY}"`);
-                break;
-            }
-            case 'group': {
-                elementSvgString = '';
-                break;
-            }
-        }
-
-        const fullSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="${svgWidth}" height="${svgHeight}">${elementSvgString}</svg>`;
-        
-        const img = new Image();
-        img.crossOrigin = "anonymous";
-        const svgDataUrl = `data:image/svg+xml;base64,${btoa(unescape(encodeURIComponent(fullSvg)))}`;
-
-        img.onload = () => {
-            const canvas = document.createElement('canvas');
-            canvas.width = svgWidth;
-            canvas.height = svgHeight;
-            const ctx = canvas.getContext('2d');
-            if (ctx) {
-                ctx.drawImage(img, 0, 0);
-                resolve({ href: canvas.toDataURL('image/png'), mimeType: 'image/png' });
-            } else {
-                reject(new Error('Could not get canvas context.'));
-            }
-        };
-        img.onerror = (err) => {
-            reject(new Error(`Failed to load SVG into image: ${err}`));
-        };
-        img.src = svgDataUrl;
-    });
-};
-
-const rasterizeElements = (elementsToRasterize: Exclude<Element, ImageElement | VideoElement>[]): Promise<{ href: string; mimeType: 'image/png', width: number, height: number }> => {
-    return new Promise((resolve, reject) => {
-        if (elementsToRasterize.length === 0) {
-            return reject(new Error("No elements to rasterize."));
-        }
-
-        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-        elementsToRasterize.forEach(element => {
-            const bounds = getElementBounds(element);
-            minX = Math.min(minX, bounds.x);
-            minY = Math.min(minY, bounds.y);
-            maxX = Math.max(maxX, bounds.x + bounds.width);
-            maxY = Math.max(maxY, bounds.y + bounds.height);
-        });
-
-        const combinedWidth = maxX - minX;
-        const combinedHeight = maxY - minY;
-
-        if (combinedWidth <= 0 || combinedHeight <= 0) {
-            return reject(new Error('Cannot rasterize elements with zero or negative dimensions.'));
-        }
-
-        const padding = 10;
-        const svgWidth = combinedWidth + padding * 2;
-        const svgHeight = combinedHeight + padding * 2;
-        
-        const elementSvgStrings = elementsToRasterize.map(element => {
-            const offsetX = -minX + padding;
-            const offsetY = -minY + padding;
-
-            let elementSvgString = '';
-            switch (element.type) {
-                 case 'path': {
-                    const pointsWithOffset = element.points.map(p => ({ x: p.x + offsetX, y: p.y + offsetY }));
-                    const pathData = pointsWithOffset.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x} ${p.y}`).join(' ');
-                    elementSvgString = `<path d="${pathData}" stroke="${element.strokeColor}" stroke-width="${element.strokeWidth}" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="${element.strokeOpacity || 1}" />`;
-                    break;
-                 }
-                case 'shape': {
-                    const shapeProps = `transform="translate(${element.x + offsetX}, ${element.y + offsetY})" fill="${element.fillColor}" stroke="${element.strokeColor}" stroke-width="${element.strokeWidth}"`;
-                    if (element.shapeType === 'rectangle') elementSvgString = `<rect width="${element.width}" height="${element.height}" rx="${element.borderRadius || 0}" ry="${element.borderRadius || 0}" ${shapeProps} />`;
-                    else if (element.shapeType === 'circle') elementSvgString = `<ellipse cx="${element.width/2}" cy="${element.height/2}" rx="${element.width/2}" ry="${element.height/2}" ${shapeProps} />`;
-                    else if (element.shapeType === 'triangle') elementSvgString = `<polygon points="${element.width/2},0 0,${element.height} ${element.width},${element.height}" ${shapeProps} />`;
-                    break;
-                }
-                case 'arrow': {
-                     const [start, end] = element.points;
-                     const angle = Math.atan2(end.y - start.y, end.x - start.x);
-                     const headLength = element.strokeWidth * 4;
-
-                     const arrowHeadHeight = headLength * Math.cos(Math.PI / 6);
-                     const lineEnd = {
-                        x: end.x - arrowHeadHeight * Math.cos(angle),
-                        y: end.y - arrowHeadHeight * Math.sin(angle),
-                     };
-
-                     const headPoint1 = { x: end.x - headLength * Math.cos(angle - Math.PI / 6), y: end.y - headLength * Math.sin(angle - Math.PI / 6) };
-                     const headPoint2 = { x: end.x - headLength * Math.cos(angle + Math.PI / 6), y: end.y - headLength * Math.sin(angle + Math.PI / 6) };
-                     elementSvgString = `
-                        <line x1="${start.x + offsetX}" y1="${start.y + offsetY}" x2="${lineEnd.x + offsetX}" y2="${lineEnd.y + offsetY}" stroke="${element.strokeColor}" stroke-width="${element.strokeWidth}" stroke-linecap="round" />
-                        <polygon points="${end.x + offsetX},${end.y + offsetY} ${headPoint1.x + offsetX},${headPoint1.y + offsetY} ${headPoint2.x + offsetX},${headPoint2.y + offsetY}" fill="${element.strokeColor}" />
-                     `;
-                    break;
-                }
-                 case 'line': {
-                     const [start, end] = element.points;
-                     elementSvgString = `<line x1="${start.x + offsetX}" y1="${start.y + offsetY}" x2="${end.x + offsetX}" y2="${end.y + offsetY}" stroke="${element.strokeColor}" stroke-width="${element.strokeWidth}" stroke-linecap="round" />`;
-                    break;
-                 }
-                case 'text': {
-                     elementSvgString = `
-                        <foreignObject x="${element.x + offsetX}" y="${element.y + offsetY}" width="${element.width}" height="${element.height}">
-                            <div xmlns="http://www.w3.org/1999/xhtml" style="font-size: ${element.fontSize}px; color: ${element.fontColor}; width: 100%; height: 100%; word-break: break-word; font-family: sans-serif; padding:0; margin:0; line-height: 1.2;">
-                                ${element.text.replace(/\n/g, '<br />')}
-                            </div>
-                        </foreignObject>
-                     `;
-                    break;
-                }
-                case 'group': {
-                    elementSvgString = '';
-                    break;
-                }
-            }
-            return elementSvgString;
-        }).join('');
-
-        const fullSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="${svgWidth}" height="${svgHeight}">${elementSvgStrings}</svg>`;
-        
-        const img = new Image();
-        img.crossOrigin = "anonymous";
-        const svgDataUrl = `data:image/svg+xml;base64,${btoa(unescape(encodeURIComponent(fullSvg)))}`;
-
-        img.onload = () => {
-            const canvas = document.createElement('canvas');
-            canvas.width = svgWidth;
-            canvas.height = svgHeight;
-            const ctx = canvas.getContext('2d');
-            if (ctx) {
-                ctx.drawImage(img, 0, 0);
-                resolve({ 
-                    href: canvas.toDataURL('image/png'), 
-                    mimeType: 'image/png',
-                    width: svgWidth,
-                    height: svgHeight
-                });
-            } else {
-                reject(new Error('Could not get canvas context.'));
-            }
-        };
-        img.onerror = (err) => {
-            reject(new Error(`Failed to load SVG into image: ${err}`));
-        };
-        img.src = svgDataUrl;
-    });
-};
-
-const rasterizeMask = (
-    maskPaths: PathElement[],
-    baseImage: ImageElement
-): Promise<{ href: string; mimeType: 'image/png' }> => {
-    return new Promise((resolve, reject) => {
-        const { width, height, x: imageX, y: imageY } = baseImage;
-        if (width <= 0 || height <= 0) {
-            return reject(new Error('Base image has invalid dimensions.'));
-        }
-
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-            return reject(new Error('Could not get canvas context for mask.'));
-        }
-
-        // Black background for areas to be kept
-        ctx.fillStyle = 'black';
-        ctx.fillRect(0, 0, width, height);
-
-        // White for areas to be inpainted
-        ctx.strokeStyle = 'white';
-        ctx.fillStyle = 'white';
-        ctx.lineCap = 'round';
-        ctx.lineJoin = 'round';
-
-        maskPaths.forEach(path => {
-            ctx.lineWidth = path.strokeWidth;
-            ctx.beginPath();
-            
-            if (path.points.length === 1) {
-                const point = path.points[0];
-                ctx.arc(point.x - imageX, point.y - imageY, path.strokeWidth / 2, 0, 2 * Math.PI);
-                ctx.fill();
-            } else if (path.points.length > 1) {
-                const startPoint = path.points[0];
-                ctx.moveTo(startPoint.x - imageX, startPoint.y - imageY);
-                for (let i = 1; i < path.points.length; i++) {
-                    const point = path.points[i];
-                    ctx.lineTo(point.x - imageX, point.y - imageY);
-                }
-                ctx.stroke();
-            }
-        });
-
-        resolve({ href: canvas.toDataURL('image/png'), mimeType: 'image/png' });
-    });
 };
 
 const createNewBoard = (name: string): Board => {
@@ -365,28 +105,7 @@ const createNewBoard = (name: string): Board => {
     };
 };
 
-const DEFAULT_MODEL_PREFS: ModelPreference = {
-    textModel: 'gemini-2.5-pro',
-    imageModel: 'gemini-2.5-flash-image-preview',
-    videoModel: 'veo-2.0-generate-001',
-    agentModel: 'banana-vision-v1',
-};
-
-// 根据 provider 映射出可选模型列表
-const PROVIDER_MODELS: Record<string, { text: string[]; image: string[]; video: string[] }> = {
-    google:    { text: ['gemini-2.5-pro', 'gemini-2.5-flash'], image: ['gemini-2.5-flash-image-preview', 'imagen-4.0-generate-001'], video: ['veo-2.0-generate-001'] },
-    openai:    { text: ['gpt-4o-mini'], image: ['dall-e-3'], video: [] },
-    anthropic: { text: ['claude-3-5-sonnet'], image: [], video: [] },
-    qwen:      { text: ['qwen-max'], image: [], video: [] },
-    stability: { text: [], image: ['sdxl'], video: [] },
-    banana:    { text: [], image: [], video: [] },
-};
-// 兜底：当用户没有任何 API Key 时的默认选项（不可用，仅占位）
-const FALLBACK_TEXT_OPTIONS = ['gemini-2.5-pro'];
-const FALLBACK_IMAGE_OPTIONS = ['gemini-2.5-flash-image-preview'];
-const FALLBACK_VIDEO_OPTIONS = ['veo-2.0-generate-001'];
-const BOARDS_STORAGE_KEY = 'boards.v1';
-const ACTIVE_BOARD_STORAGE_KEY = 'boards.activeId.v1';
+const DEFAULT_BOARD: Board = createNewBoard('Board 1');
 
 const THEME_PALETTES = {
     light: {
@@ -403,76 +122,53 @@ const THEME_PALETTES = {
     },
 } as const;
 
-const inferCapabilitiesByProvider = (provider: AIProvider): AICapability[] => {
-    switch (provider) {
-        case 'google':
-            return ['text', 'image', 'video'];
-        case 'openai':
-            return ['text', 'image'];
-        case 'anthropic':
-        case 'qwen':
-            return ['text'];
-        case 'stability':
-            return ['image'];
-        case 'banana':
-            return ['agent'];
-        case 'custom':
-            return ['text', 'image', 'video'];
-        default:
-            return ['text'];
-    }
+const loadBoardsFromStorage = async (): Promise<Board[]> => {
+    const loaded = await loadBoardsFromDB();
+    if (loaded.length > 0) return loaded;
+    return [DEFAULT_BOARD];
 };
 
-const normalizeApiKeyEntry = (item: Partial<UserApiKey>): UserApiKey | null => {
-    if (!item || !item.id || !item.provider || !item.key) return null;
-    return {
-        id: item.id,
-        provider: item.provider,
-        capabilities:
-            Array.isArray(item.capabilities) && item.capabilities.length > 0
-                ? item.capabilities
-                : inferCapabilitiesByProvider(item.provider),
-        key: item.key,
-        baseUrl: item.baseUrl,
-        name: item.name,
-        isDefault: item.isDefault,
-        status: item.status,
-        createdAt: item.createdAt || Date.now(),
-        updatedAt: item.updatedAt || Date.now(),
-    };
-};
+const AppInner: React.FC = () => {
+    const [boards, setBoards] = useState<Board[]>([DEFAULT_BOARD]);
+    const [activeBoardId, setActiveBoardId] = useState<string>(DEFAULT_BOARD.id);
 
-const hasCapabilityOverlap = (left: AICapability[], right: AICapability[]) =>
-    left.some(capability => right.includes(capability));
+    useEffect(() => {
+        let cancelled = false;
+        (async () => {
+            await migrateBoardsFromLocalStorage();
+            const loadedBoards = await loadBoardsFromStorage();
+            if (cancelled) return;
+            const nextBoards = loadedBoards.length ? loadedBoards : [DEFAULT_BOARD];
+            setBoards(nextBoards);
+            const savedActiveId = await loadActiveBoardIdFromDB();
+            if (cancelled) return;
+            const fallbackId = nextBoards[0]?.id || DEFAULT_BOARD.id;
+            const nextActiveId =
+                savedActiveId && nextBoards.some(b => b.id === savedActiveId) ? savedActiveId : fallbackId;
+            setActiveBoardId(nextActiveId);
+        })();
+        return () => { cancelled = true; };
+    }, []);
 
-const loadBoardsFromStorage = (): Board[] => {
-    try {
-        const raw = localStorage.getItem(BOARDS_STORAGE_KEY);
-        const parsed = raw ? JSON.parse(raw) : null;
-        if (!Array.isArray(parsed) || parsed.length === 0) {
-            return [createNewBoard('Board 1')];
-        }
+    useEffect(() => {
+        let cancelled = false;
+        (async () => {
+            await migrateHistoryFromLocalStorage();
+            const history = await loadGenerationHistory();
+            if (!cancelled) setGenerationHistory(history);
+        })();
+        return () => { cancelled = true; };
+    }, []);
 
-        const boards = parsed.filter((board): board is Board => {
-            return !!board && typeof board.id === 'string' && typeof board.name === 'string' && Array.isArray(board.elements);
-        });
-
-        return boards.length > 0 ? boards : [createNewBoard('Board 1')];
-    } catch {
-        return [createNewBoard('Board 1')];
-    }
-};
-
-const App: React.FC = () => {
-    const [boards, setBoards] = useState<Board[]>(() => loadBoardsFromStorage());
-    const [activeBoardId, setActiveBoardId] = useState<string>(() => {
-        try {
-            const saved = localStorage.getItem(ACTIVE_BOARD_STORAGE_KEY);
-            return saved || '';
-        } catch {
-            return '';
-        }
-    });
+    useEffect(() => {
+        let cancelled = false;
+        (async () => {
+            await migrateAssetLibraryFromLocalStorage();
+            const lib = await loadAssetLibrary();
+            if (!cancelled) setAssetLibrary(lib);
+        })();
+        return () => { cancelled = true; };
+    }, []);
 
     const activeBoard = useMemo(() => {
         return boards.find(b => b.id === activeBoardId) ?? boards[0];
@@ -484,59 +180,132 @@ const App: React.FC = () => {
     const [drawingOptions, setDrawingOptions] = useState({ strokeColor: '#111827', strokeWidth: 5 });
     const [selectedElementIds, setSelectedElementIds] = useState<string[]>([]);
     const [selectionBox, setSelectionBox] = useState<Rect | null>(null);
+    const [alignmentGuides, setAlignmentGuides] = useState<Guide[]>([]);
     const [prompt, setPrompt] = useState('');
     const [promptAttachments, setPromptAttachments] = useState<ChatAttachment[]>([]);
     const [chatAttachments, setChatAttachments] = useState<ChatAttachment[]>([]);
     // @ 瀵洜鏁ら崗鍐 id 閸掓銆冮敍鍫㈡暠 PromptBar 閸︺劎鏁ら幋椋庡仯閸戣崵鏁撻幋鎰閸氬本顒炴潻鍥ㄦ降閿?
     const [mentionedElementIds, setMentionedElementIds] = useState<string[]>([]);
-    const [isEnhancingPrompt, setIsEnhancingPrompt] = useState(false);
-    const [isLoading, setIsLoading] = useState(false);
-    const [error, setError] = useState<string | null>(null);
-    const [isSettingsPanelOpen, setIsSettingsPanelOpen] = useState(false);
-    const [isLayerMinimized, setIsLayerMinimized] = useState(() => {
-        const saved = localStorage.getItem('layerPanelMinimized');
-        return saved === 'true';
-    });
-    const [isInspirationMinimized, setIsInspirationMinimized] = useState(() => {
-        const saved = localStorage.getItem('inspirationPanelMinimized');
-        return saved === 'true';
-    });
-    const [toolbarLeft, setToolbarLeft] = useState(68); // 瀹搞儱鍙块弽蹇曟畱 left 娴ｅ秶鐤?
-    const [rightPanelWidth, setRightPanelWidth] = useState(2); // 閸欏厖鏅堕棃銏℃緲鐎圭偤妾€硅棄瀹抽敍鍫㈡暏閿?PromptBar 閸氬本顒為敓?
-    const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
-    const [wheelAction, setWheelAction] = useState<WheelAction>('zoom');
-    const [croppingState, setCroppingState] = useState<{ elementId: string; originalElement: ImageElement; cropBox: Rect } | null>(null);
-    const [alignmentGuides, setAlignmentGuides] = useState<Guide[]>([]);
+    const [loadingCount, setLoadingCount] = useState(0);
+    const [generationNodeRuntime, setGenerationNodeRuntime] = useState<Record<string, GenerationNodeRuntime>>({});
+	    const [error, setError] = useState<string | null>(null);
+	    const [isSettingsPanelOpen, setIsSettingsPanelOpen] = useState(false);
+
+        // Global error handlers (non-React async errors)
+        useEffect(() => {
+            const onUnhandledRejection = (event: PromiseRejectionEvent) => {
+                const reason = (event as any).reason;
+                const message =
+                    reason instanceof Error ? reason.message : typeof reason === 'string' ? reason : 'Unhandled rejection';
+                setError(prev => prev ?? message);
+                console.error('Unhandled rejection:', reason);
+            };
+            const onWindowError = (event: ErrorEvent) => {
+                const message = event.error instanceof Error ? event.error.message : event.message || 'Window error';
+                setError(prev => prev ?? message);
+                console.error('Window error:', event.error || event.message);
+            };
+
+            window.addEventListener('unhandledrejection', onUnhandledRejection);
+            window.addEventListener('error', onWindowError);
+            return () => {
+                window.removeEventListener('unhandledrejection', onUnhandledRejection);
+                window.removeEventListener('error', onWindowError);
+            };
+        }, []);
+    // ─── Panel Minimize State (Managed by Preferences Store) ───
+    const { isLayerPanelMinimized, isInspirationPanelMinimized, preferencesDispatch } = usePreferencesStore();
+    
+    // Remove local state and useEffect persistence, using store instead
+    const isLayerMinimized = isLayerPanelMinimized;
+    const setIsLayerMinimized = (value: boolean | ((prev: boolean) => boolean)) => {
+        const newValue = typeof value === 'function' ? value(isLayerMinimized) : value;
+        preferencesDispatch({ type: 'setLayerPanelMinimized', value: newValue });
+    };
+    const isInspirationMinimized = isInspirationPanelMinimized;
+    const setIsInspirationMinimized = (value: boolean | ((prev: boolean) => boolean)) => {
+        const newValue = typeof value === 'function' ? value(isInspirationMinimized) : value;
+        preferencesDispatch({ type: 'setInspirationPanelMinimized', value: newValue });
+    };
+    // ─── End Panel Minimize State ───
+	    const [toolbarLeft, setToolbarLeft] = useState(68); // 瀹搞儱鍙块弽蹇曟畱 left 娴ｅ秶鐤?
+	    const [rightPanelWidth, setRightPanelWidth] = useState(2); // 閸欏厖鏅堕棃銏℃緲鐎圭偤妾€硅棄瀹抽敍鍫㈡暏閿?PromptBar 閸氬本顒為敓?
+	    const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
+	    const [croppingState, setCroppingState] = useState<{ elementId: string; originalElement: ImageElement; cropBox: Rect } | null>(null);
+    const [dragPreview, setDragPreview] = useState<{ movingElementIds: Set<string>; dx: number; dy: number } | null>(null);
+    const dragPreviewRef = useRef<{ movingElementIds: Set<string>; dx: number; dy: number } | null>(null);
     const [contextMenu, setContextMenu] = useState<{ x: number; y: number; elementId: string | null } | null>(null);
-    const [assetLibrary, setAssetLibrary] = useState<AssetLibrary>(() => loadAssetLibrary());
-    const [generationHistory, setGenerationHistory] = useState<GenerationHistoryItem[]>(() => loadGenerationHistory());
+    const [assetLibrary, setAssetLibrary] = useState<AssetLibrary>({ character: [], scene: [], prop: [] });
+    const [generationHistory, setGenerationHistory] = useState<GenerationHistoryItem[]>([]);
     const [isAssetPanelOpen, setIsAssetPanelOpen] = useState(false);
     const [addAssetModal, setAddAssetModal] = useState<{ open: boolean; dataUrl: string; mimeType: string; width: number; height: number } | null>(null);
+    const boardsSaveTimerRef = useRef<number | null>(null);
+    const dragOffsetRef = useRef<{ dx: number; dy: number }>({ dx: 0, dy: 0 });
+    const generationTimersRef = useRef<Record<string, number>>({});
+    const generationAnchorByBoardRef = useRef<Record<string, Rect>>({});
+    const noop = useCallback(() => {}, []);
+    const handleToggleLayerSidebar = useCallback(() => setIsLayerMinimized(prev => !prev), [preferencesDispatch, isLayerMinimized]);
+    const handleToggleInspirationSidebar = useCallback(() => setIsInspirationMinimized(prev => !prev), [preferencesDispatch, isInspirationMinimized]);
+    const handleOpenSettings = useCallback(() => setIsSettingsPanelOpen(true), []);
+    const handleCloseSettings = useCallback(() => setIsSettingsPanelOpen(false), []);
+    const handleCloseAssetModal = useCallback(() => setAddAssetModal(null), []);
+    const handleSelectElementInSidebar = useCallback((id: string | null) => setSelectedElementIds(id ? [id] : []), []);
+    const handleRemoveFromLibrary = useCallback((cat: AssetCategory, id: string) => setAssetLibrary(prev => removeAsset(prev, cat, id)), []);
+    const handleRenameInLibrary = useCallback((cat: AssetCategory, id: string, name: string) => setAssetLibrary(prev => renameAsset(prev, cat, id, name)), []);
     
-    // Persist minimize state
-    useEffect(() => {
-        localStorage.setItem('layerPanelMinimized', isLayerMinimized.toString());
-    }, [isLayerMinimized]);
+    // Panel minimize state persistence now handled by preferences-store
     
-    useEffect(() => {
-        localStorage.setItem('inspirationPanelMinimized', isInspirationMinimized.toString());
-    }, [isInspirationMinimized]);
-
     useEffect(() => {
         const handleResize = () => setViewportWidth(window.innerWidth);
         window.addEventListener('resize', handleResize);
         return () => window.removeEventListener('resize', handleResize);
     }, []);
 
+    useEffect(() => {
+        return () => {
+            if (mouseMoveRafId.current !== null) {
+                cancelAnimationFrame(mouseMoveRafId.current);
+            }
+            if (wheelRafId.current !== null) {
+                cancelAnimationFrame(wheelRafId.current);
+            }
+            Object.values(generationTimersRef.current).forEach(timerId => window.clearInterval(timerId));
+            generationTimersRef.current = {};
+        };
+    }, []);
+
     const chromeMetrics = useMemo(() => getCompactChromeMetrics(viewportWidth), [viewportWidth]);
 
     useEffect(() => {
-        localStorage.setItem(BOARDS_STORAGE_KEY, JSON.stringify(boards));
+        if (boardsSaveTimerRef.current !== null) {
+            window.clearTimeout(boardsSaveTimerRef.current);
+        }
+        boardsSaveTimerRef.current = window.setTimeout(() => {
+            void saveBoardsToDB(boards).catch(err => {
+                console.error('Persist boards failed:', err);
+                setError(prev => prev ?? '保存画布到本地数据库失败，请稍后重试。');
+            });
+        }, 350);
+
+        return () => {
+            if (boardsSaveTimerRef.current !== null) {
+                window.clearTimeout(boardsSaveTimerRef.current);
+            }
+        };
     }, [boards]);
 
     useEffect(() => {
         if (!activeBoardId) return;
-        localStorage.setItem(ACTIVE_BOARD_STORAGE_KEY, activeBoardId);
+        let cancelled = false;
+        (async () => {
+            try {
+                await saveActiveBoardIdToDB(activeBoardId);
+            } catch (err) {
+                console.error('Persist active board failed:', err);
+                if (!cancelled) setError(prev => prev ?? '保存当前画布 ID 到本地数据库失败。');
+            }
+        })();
+        return () => { cancelled = true; };
     }, [activeBoardId]);
     
     useEffect(() => {
@@ -559,91 +328,36 @@ const App: React.FC = () => {
     const [editingElement, setEditingElement] = useState<{ id: string; text: string; } | null>(null);
     const [lassoPath, setLassoPath] = useState<Point[] | null>(null);
 
-    const [language, setLanguage] = useState<'en' | 'zho'>('en');
-    const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
-        try {
-            const saved = localStorage.getItem('themeMode.v1');
-            return saved === 'light' || saved === 'dark' || saved === 'system' ? saved : 'system';
-        } catch {
-            return 'system';
-        }
-    });
+    const providerStore = useProviderStore();
+    const prefs = usePreferencesStore();
+    const {
+        language,
+        setLanguage,
+        themeMode,
+        setThemeMode,
+        wheelAction,
+        setWheelAction,
+        imageAspectRatio,
+        imageResolution,
+        setImageAspectRatio,
+        setImageResolution,
+        clearKeysOnExit,
+        setClearKeysOnExit,
+        characterLocks,
+        activeCharacterLockId,
+        setCharacterLocks,
+        setActiveCharacterLockId,
+        userEffects,
+        addUserEffect,
+        deleteUserEffect,
+    } = prefs;
+
     const [systemTheme, setSystemTheme] = useState<'light' | 'dark'>(() => {
         if (typeof window === 'undefined') return 'light';
         return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
     });
-    useEffect(() => {
-        localStorage.setItem('themeMode.v1', themeMode);
-    }, [themeMode]);
-    const [userApiKeys, setUserApiKeys] = useState<UserApiKey[]>([]);
-    const [apiKeysLoaded, setApiKeysLoaded] = useState(false);
-    const [clearKeysOnExit, setClearKeysOnExit] = useState<boolean>(() => {
-        try { return localStorage.getItem('security.clearKeysOnExit') === 'true'; } catch { return false; }
-    });
-    const [modelPreference, setModelPreference] = useState<ModelPreference>(() => {
-        try {
-            const raw = localStorage.getItem('modelPreference.v1');
-            return raw ? { ...DEFAULT_MODEL_PREFS, ...JSON.parse(raw) } : DEFAULT_MODEL_PREFS;
-        } catch {
-            return DEFAULT_MODEL_PREFS;
-        }
-    });
-    
-    const [userEffects, setUserEffects] = useState<UserEffect[]>(() => {
-        try {
-            const saved = localStorage.getItem('userEffects');
-            return saved ? JSON.parse(saved) : [];
-        } catch (error) {
-            console.error("Failed to parse user effects from localStorage", error);
-            return [];
-        }
-    });
-    const [characterLocks, setCharacterLocks] = useState<CharacterLockProfile[]>(() => {
-        try {
-            const raw = localStorage.getItem('characterLocks.v1');
-            return raw ? JSON.parse(raw) : [];
-        } catch {
-            return [];
-        }
-    });
-    const [activeCharacterLockId, setActiveCharacterLockId] = useState<string | null>(() => {
-        return localStorage.getItem('characterLocks.activeId') || null;
-    });
-    
-    const [generationMode, setGenerationMode] = useState<'image' | 'video' | 'keyframe'>('image');
-    const [videoAspectRatio, setVideoAspectRatio] = useState<'16:9' | '9:16'>('16:9');
     const [progressMessage, setProgressMessage] = useState<string>('');
-    const [isAutoEnhanceEnabled, setIsAutoEnhanceEnabled] = useState<boolean>(() => {
-        try { return localStorage.getItem('autoEnhance.v1') === 'true'; } catch { return false; }
-    });
-
-    // ── API 配置管理 Store ──────────────────────────────────────
-    const apiConfigStore = useAPIConfigStore();
-
-    // 根据用户已配置的 API Key 动态计算可选模型列表
-    const dynamicModelOptions = useMemo(() => {
-        const textSet = new Set<string>();
-        const imageSet = new Set<string>();
-        const videoSet = new Set<string>();
-        for (const key of userApiKeys) {
-            const providerModels = PROVIDER_MODELS[key.provider];
-            if (!providerModels) continue;
-            const caps = key.capabilities?.length ? key.capabilities : inferCapabilitiesByProvider(key.provider);
-            if (caps.includes('text'))  providerModels.text.forEach(m => textSet.add(m));
-            if (caps.includes('image')) providerModels.image.forEach(m => imageSet.add(m));
-            if (caps.includes('video')) providerModels.video.forEach(m => videoSet.add(m));
-        }
-        return {
-            text:  textSet.size > 0 ? Array.from(textSet) : FALLBACK_TEXT_OPTIONS,
-            image: imageSet.size > 0 ? Array.from(imageSet) : FALLBACK_IMAGE_OPTIONS,
-            video: videoSet.size > 0 ? Array.from(videoSet) : FALLBACK_VIDEO_OPTIONS,
-        };
-    }, [userApiKeys]);
-
-    // 持久化 autoEnhance 开关
-    useEffect(() => {
-        localStorage.setItem('autoEnhance.v1', isAutoEnhanceEnabled.toString());
-    }, [isAutoEnhanceEnabled]);
+    const isLoading = loadingCount > 0;
 
     const resolvedTheme = themeMode === 'system' ? systemTheme : themeMode;
     const themePalette = THEME_PALETTES[resolvedTheme];
@@ -655,12 +369,20 @@ const App: React.FC = () => {
     const resizeStartInfo = useRef<{ originalElement: ImageElement | ShapeElement | TextElement | VideoElement; startCanvasPoint: Point; handle: string; shiftKey: boolean } | null>(null);
     const cropStartInfo = useRef<{ originalCropBox: Rect, startCanvasPoint: Point } | null>(null);
     const dragStartElementPositions = useRef<Map<string, {x: number, y: number} | Point[]>>(new Map());
+    const dragSessionRef = useRef<DragSession | null>(null);
+    const pendingMouseMoveRef = useRef<MouseMoveSnapshot | null>(null);
+    const mouseMoveRafId = useRef<number | null>(null);
+    const pendingWheelUpdate = useRef<{ zoom: number; panOffset: Point } | null>(null);
+    const wheelRafId = useRef<number | null>(null);
+    const processMouseMoveRef = useRef<(snapshot: MouseMoveSnapshot) => void>(() => {});
+    const handleMouseUpRef = useRef<() => void>(() => {});
     const elementsRef = useRef(elements);
     const svgRef = useRef<SVGSVGElement>(null);
     const editingTextareaRef = useRef<HTMLTextAreaElement>(null);
     const previousToolRef = useRef<Tool>('select');
     const spacebarDownTime = useRef<number | null>(null);
     elementsRef.current = elements;
+    const deferredElements = useDeferredValue(elements);
 
     useEffect(() => {
         setSelectedElementIds([]);
@@ -676,167 +398,47 @@ const App: React.FC = () => {
             setActiveBoardId(boards[0].id);
         }
     }, [boards, activeBoardId]);
-    
-    useEffect(() => {
-        try {
-            localStorage.setItem('userEffects', JSON.stringify(userEffects));
-        } catch (error) {
-            console.error("Failed to save user effects to localStorage", error);
-        }
-    }, [userEffects]);
-
-    // 从加密存储异步加载 API Key（首次挂载 + 兼容迁移旧明文）
-    useEffect(() => {
-        let cancelled = false;
-        (async () => {
-            await migrateLegacyKeys();
-            const keys = await loadKeysDecrypted<Partial<UserApiKey>[]>();
-            if (cancelled) return;
-            const normalized = (keys || [])
-                .map(normalizeApiKeyEntry)
-                .filter((item): item is UserApiKey => !!item);
-            setUserApiKeys(normalized);
-            setApiKeysLoaded(true);
-        })();
-        return () => { cancelled = true; };
-    }, []);
-
-    // 持久化 API Key（加密写入）
-    useEffect(() => {
-        if (!apiKeysLoaded) return; // 防止初始空数组覆盖加密数据
-        saveKeysEncrypted(userApiKeys);
-    }, [userApiKeys, apiKeysLoaded]);
-
-    // 持久化 clearKeysOnExit 设置
-    useEffect(() => {
-        localStorage.setItem('security.clearKeysOnExit', clearKeysOnExit.toString());
-    }, [clearKeysOnExit]);
-
-    // 退出时清除 API Key
-    useEffect(() => {
-        if (!clearKeysOnExit) return;
-        const handleBeforeUnload = () => { clearAllKeyData(); };
-        window.addEventListener('beforeunload', handleBeforeUnload);
-        return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-    }, [clearKeysOnExit]);
-
-    useEffect(() => {
-        localStorage.setItem('modelPreference.v1', JSON.stringify(modelPreference));
-    }, [modelPreference]);
-
-    useEffect(() => {
-        localStorage.setItem('characterLocks.v1', JSON.stringify(characterLocks));
-    }, [characterLocks]);
-
-    useEffect(() => {
-        if (activeCharacterLockId) {
-            localStorage.setItem('characterLocks.activeId', activeCharacterLockId);
-        } else {
-            localStorage.removeItem('characterLocks.activeId');
-        }
-    }, [activeCharacterLockId]);
 
     useEffect(() => {
         if (activeCharacterLockId && !characterLocks.some(lock => lock.id === activeCharacterLockId)) {
             setActiveCharacterLockId(null);
+            setCharacterLocks(prev => prev.map(lock => ({ ...lock, isActive: false })));
         }
-    }, [characterLocks, activeCharacterLockId]);
-
-    const getPreferredApiKey = useCallback((capability: AICapability, provider?: AIProvider) => {
-        const matches = userApiKeys.filter(key => {
-            const capabilities = key.capabilities?.length ? key.capabilities : inferCapabilitiesByProvider(key.provider);
-            return capabilities.includes(capability) && (!provider || key.provider === provider);
-        });
-        return matches.find(key => key.isDefault) || matches[0];
-    }, [userApiKeys]);
+    }, [characterLocks, activeCharacterLockId, setActiveCharacterLockId, setCharacterLocks]);
 
     useEffect(() => {
-        const textProvider = inferProviderFromModel(modelPreference.textModel);
-        const imageProvider = inferProviderFromModel(modelPreference.imageModel);
-        const videoProvider = inferProviderFromModel(modelPreference.videoModel);
+        if (!clearKeysOnExit) return;
+        const handleBeforeUnload = () => { void providerStore.clearSecrets(); };
+        window.addEventListener('beforeunload', handleBeforeUnload);
+        return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+    }, [clearKeysOnExit, providerStore]);
 
-        const googleTextKey = getPreferredApiKey('text', 'google');
-        const googleImageKey = getPreferredApiKey('image', 'google');
-        const googleVideoKey = getPreferredApiKey('video', 'google');
-        const bananaKey = getPreferredApiKey('agent', 'banana');
-
+    const selectedImageModel = providerStore.getActiveModelId('image') || '';
+    const activeImageProfile = providerStore.getActiveProfile('image');
+    useEffect(() => {
+        const provider = activeImageProfile?.provider;
         setGeminiRuntimeConfig({
-            textApiKey: googleTextKey?.key,
-            imageApiKey: googleImageKey?.key || googleTextKey?.key,
-            videoApiKey: googleVideoKey?.key || googleImageKey?.key || googleTextKey?.key,
-            textModel: textProvider === 'google' ? modelPreference.textModel : undefined,
+            imageApiKey: provider === 'google' ? activeImageProfile?.apiKey : undefined,
             imageModel:
-                imageProvider === 'google' && modelPreference.imageModel.startsWith('gemini')
-                    ? modelPreference.imageModel
+                provider === 'google' && selectedImageModel.startsWith('gemini')
+                    ? selectedImageModel
                     : undefined,
             textToImageModel:
-                imageProvider === 'google' && modelPreference.imageModel.startsWith('imagen')
-                    ? modelPreference.imageModel
+                provider === 'google' && selectedImageModel.startsWith('imagen')
+                    ? selectedImageModel
                     : undefined,
-            videoModel: videoProvider === 'google' ? modelPreference.videoModel : undefined,
+            imageAspectRatio,
+            imageSize: imageResolution,
         });
-        setBananaRuntimeConfig({
-            apiKey: bananaKey?.key,
-            splitUrl: bananaKey?.baseUrl ? `${bananaKey.baseUrl.replace(/\/$/, '')}/split-layers` : undefined,
-            agentUrl: bananaKey?.baseUrl ? `${bananaKey.baseUrl.replace(/\/$/, '')}/agent` : undefined,
-        });
-    }, [getPreferredApiKey, modelPreference]);
+    }, [activeImageProfile, selectedImageModel, imageAspectRatio, imageResolution]);
 
     const handleAddUserEffect = useCallback((effect: UserEffect) => {
-        setUserEffects(prev => [...prev, effect]);
-    }, []);
+        addUserEffect(effect);
+    }, [addUserEffect]);
 
     const handleDeleteUserEffect = useCallback((id: string) => {
-        setUserEffects(prev => prev.filter(effect => effect.id !== id));
-    }, []);
-
-    const handleAddApiKey = useCallback((payload: Omit<UserApiKey, 'id' | 'createdAt' | 'updatedAt'>) => {
-        const now = Date.now();
-        const capabilities = payload.capabilities?.length ? payload.capabilities : inferCapabilitiesByProvider(payload.provider);
-        const nextKey: UserApiKey = {
-            ...payload,
-            capabilities,
-            id: generateId(),
-            createdAt: now,
-            updatedAt: now,
-        };
-        setUserApiKeys(prev => {
-            const isFirstOfCapabilities = !prev.some(k =>
-                hasCapabilityOverlap(
-                    k.capabilities?.length ? k.capabilities : inferCapabilitiesByProvider(k.provider),
-                    capabilities
-                )
-            );
-            const shouldSetDefault = payload.isDefault || isFirstOfCapabilities;
-            const withDefault = shouldSetDefault
-                ? prev.map(k => {
-                    const existingCaps = k.capabilities?.length ? k.capabilities : inferCapabilitiesByProvider(k.provider);
-                    return hasCapabilityOverlap(existingCaps, capabilities)
-                        ? { ...k, isDefault: false }
-                        : k;
-                })
-                : prev;
-            return [{ ...nextKey, isDefault: shouldSetDefault }, ...withDefault];
-        });
-    }, []);
-
-    const handleDeleteApiKey = useCallback((id: string) => {
-        setUserApiKeys(prev => prev.filter(k => k.id !== id));
-    }, []);
-
-    const handleSetDefaultApiKey = useCallback((id: string) => {
-        setUserApiKeys(prev => {
-            const target = prev.find(k => k.id === id);
-            if (!target) return prev;
-            const targetCaps = target.capabilities?.length ? target.capabilities : inferCapabilitiesByProvider(target.provider);
-            return prev.map(k => {
-                const existingCaps = k.capabilities?.length ? k.capabilities : inferCapabilitiesByProvider(k.provider);
-                return hasCapabilityOverlap(existingCaps, targetCaps)
-                    ? { ...k, isDefault: k.id === id }
-                    : k;
-            });
-        });
-    }, []);
+        deleteUserEffect(id);
+    }, [deleteUserEffect]);
 
     const selectedSingleImage = useMemo<ImageElement | null>(() => {
         if (selectedElementIds.length !== 1) return null;
@@ -875,21 +477,6 @@ const App: React.FC = () => {
         setActiveCharacterLockId(next.id);
         setError(null);
     }, [selectedSingleImage, characterLocks.length]);
-
-    const handleEnhancePrompt = useCallback(async (payload: {
-        prompt: string;
-        mode: PromptEnhanceMode;
-        stylePreset?: string;
-    }) => {
-        setIsEnhancingPrompt(true);
-        try {
-            const provider = inferProviderFromModel(modelPreference.textModel);
-            const key = getPreferredApiKey('text', provider);
-            return await enhancePromptWithProvider(payload, modelPreference.textModel, key);
-        } finally {
-            setIsEnhancingPrompt(false);
-        }
-    }, [getPreferredApiKey, modelPreference.textModel]);
 
     const handleSetActiveCharacterLock = useCallback((id: string | null) => {
         setActiveCharacterLockId(id);
@@ -1013,14 +600,46 @@ const App: React.FC = () => {
 
     // (moved below commitAction)
 
-    const updateActiveBoard = (updater: (board: Board) => Board) => {
-        setBoards(prevBoards => prevBoards.map(board =>
-            board.id === activeBoardId ? updater(board) : board
-        ));
-    };
+    const beginLoading = useCallback(() => {
+        setLoadingCount(prev => prev + 1);
+    }, []);
 
-    const setElements = (updater: (prev: Element[]) => Element[], commit: boolean = true) => {
-        updateActiveBoard(board => {
+    const endLoading = useCallback(() => {
+        setLoadingCount(prev => Math.max(0, prev - 1));
+    }, []);
+
+    const clearGenerationTimer = useCallback((nodeId: string) => {
+        const timerId = generationTimersRef.current[nodeId];
+        if (timerId != null) {
+            window.clearInterval(timerId);
+            delete generationTimersRef.current[nodeId];
+        }
+    }, []);
+
+    const clearGenerationRuntime = useCallback((nodeIds: string[]) => {
+        if (nodeIds.length === 0) return;
+        nodeIds.forEach(id => clearGenerationTimer(id));
+        setGenerationNodeRuntime(prev => {
+            const next = { ...prev };
+            nodeIds.forEach(id => {
+                delete next[id];
+            });
+            return next;
+        });
+    }, [clearGenerationTimer]);
+
+    const updateBoardById = useCallback((boardId: string, updater: (board: Board) => Board) => {
+        setBoards(prevBoards => prevBoards.map(board =>
+            board.id === boardId ? updater(board) : board
+        ));
+    }, []);
+
+    const updateActiveBoard = useCallback((updater: (board: Board) => Board) => {
+        updateBoardById(activeBoardId, updater);
+    }, [activeBoardId, updateBoardById]);
+
+    const setBoardElements = useCallback((boardId: string, updater: (prev: Element[]) => Element[], commit: boolean = true) => {
+        updateBoardById(boardId, board => {
             const newElements = updater(board.elements);
             if (commit) {
                 const newHistory = [...board.history.slice(0, board.historyIndex + 1), newElements];
@@ -1036,10 +655,14 @@ const App: React.FC = () => {
                  return { ...board, elements: newElements, history: tempHistory };
             }
         });
-    };
+    }, [updateBoardById]);
+
+    const setElements = useCallback((updater: (prev: Element[]) => Element[], commit: boolean = true) => {
+        setBoardElements(activeBoardId, updater, commit);
+    }, [activeBoardId, setBoardElements]);
     
-    const commitAction = useCallback((updater: (prev: Element[]) => Element[]) => {
-        updateActiveBoard(board => {
+    const commitBoardAction = useCallback((boardId: string, updater: (prev: Element[]) => Element[]) => {
+        updateBoardById(boardId, board => {
             const newElements = updater(board.elements);
             const newHistory = [...board.history.slice(0, board.historyIndex + 1), newElements];
             return {
@@ -1049,7 +672,11 @@ const App: React.FC = () => {
                 historyIndex: newHistory.length - 1,
             };
         });
-    }, [activeBoardId]);
+    }, [updateBoardById]);
+
+    const commitAction = useCallback((updater: (prev: Element[]) => Element[]) => {
+        commitBoardAction(activeBoardId, updater);
+    }, [activeBoardId, commitBoardAction]);
 
     const handleUndo = useCallback(() => {
         updateActiveBoard(board => {
@@ -1058,7 +685,7 @@ const App: React.FC = () => {
             }
             return board;
         });
-    }, [activeBoardId]);
+    }, [updateActiveBoard]);
 
     const handleRedo = useCallback(() => {
         updateActiveBoard(board => {
@@ -1067,7 +694,7 @@ const App: React.FC = () => {
             }
             return board;
         });
-    }, [activeBoardId]);
+    }, [updateActiveBoard]);
 
     // Handle drop from AssetLibraryPanel (after commitAction and getCanvasPoint are defined)
     const handleAssetDropRef = useRef<(e: React.DragEvent) => void>();
@@ -1114,6 +741,9 @@ const App: React.FC = () => {
 
     const handleDeleteSelection = useCallback(() => {
         if (selectedElementIds.length === 0) return;
+        const generationNodeIds = elementsRef.current
+            .filter(el => selectedElementIds.includes(el.id) && el.type === 'generationNode')
+            .map(el => el.id);
         commitAction(prev => {
             const idsToDelete = new Set<string>(selectedElementIds);
             selectedElementIds.forEach(id => {
@@ -1121,8 +751,9 @@ const App: React.FC = () => {
             });
             return prev.filter(el => !idsToDelete.has(el.id));
         });
+        clearGenerationRuntime(generationNodeIds);
         setSelectedElementIds([]);
-    }, [selectedElementIds, commitAction, getDescendants]);
+    }, [selectedElementIds, commitAction, getDescendants, clearGenerationRuntime]);
 
     const handleStopEditing = useCallback(() => {
         if (!editingElement) return;
@@ -1219,6 +850,148 @@ const App: React.FC = () => {
             y: (yOnSvg - panOffset.y) / zoom,
         };
     }, [panOffset, zoom]);
+
+    const getNextGenerationNodePlacement = useCallback((boardId: string) => {
+        const size = getGenerationSizeFromSettings(imageAspectRatio, imageResolution);
+        const previous = generationAnchorByBoardRef.current[boardId];
+        if (previous) {
+            return {
+                x: previous.x,
+                y: previous.y + previous.height + GENERATION_NODE_GAP,
+                width: size.width,
+                height: size.height,
+            };
+        }
+
+        if (svgRef.current) {
+            const svgBounds = svgRef.current.getBoundingClientRect();
+            const screenCenter = { x: svgBounds.left + svgBounds.width / 2, y: svgBounds.top + svgBounds.height / 2 };
+            const canvasPoint = getCanvasPoint(screenCenter.x, screenCenter.y);
+            return {
+                x: canvasPoint.x - size.width / 2,
+                y: canvasPoint.y - size.height / 2,
+                width: size.width,
+                height: size.height,
+            };
+        }
+
+        return {
+            x: 120,
+            y: 120,
+            width: size.width,
+            height: size.height,
+        };
+    }, [getCanvasPoint, imageAspectRatio, imageResolution]);
+
+    const createGenerationNode = useCallback((boardId: string, promptText: string) => {
+        const placement = getNextGenerationNodePlacement(boardId);
+        generationAnchorByBoardRef.current[boardId] = placement;
+
+        const node: GenerationNodeElement = {
+            id: generateId(),
+            type: 'generationNode',
+            name: 'Generating Image',
+            x: placement.x,
+            y: placement.y,
+            width: placement.width,
+            height: placement.height,
+            prompt: promptText,
+            progress: GENERATION_NODE_PROGRESS_START,
+            status: 'running',
+            message: '正在排队生成...',
+            createdAt: Date.now(),
+        };
+
+        commitBoardAction(boardId, prev => [...prev, node]);
+        setGenerationNodeRuntime(prev => ({
+            ...prev,
+            [node.id]: {
+                progress: GENERATION_NODE_PROGRESS_START,
+                status: 'running',
+                message: '正在排队生成...',
+            },
+        }));
+
+        generationTimersRef.current[node.id] = window.setInterval(() => {
+            setGenerationNodeRuntime(prev => {
+                const current = prev[node.id];
+                if (!current || current.status !== 'running') return prev;
+                const remaining = GENERATION_NODE_PROGRESS_CAP - current.progress;
+                if (remaining <= 0) return prev;
+                const step = Math.max(1, Math.min(8, Math.round(remaining * 0.18)));
+                return {
+                    ...prev,
+                    [node.id]: {
+                        ...current,
+                        progress: Math.min(GENERATION_NODE_PROGRESS_CAP, current.progress + step),
+                        message: current.progress < 24 ? '正在准备模型...' : current.progress < 64 ? '正在生成图像...' : '正在整理结果...',
+                    },
+                };
+            });
+        }, 220);
+
+        return node;
+    }, [commitBoardAction, getNextGenerationNodePlacement]);
+
+    const markGenerationNodeFailed = useCallback((boardId: string, nodeId: string, message: string) => {
+        clearGenerationTimer(nodeId);
+        setGenerationNodeRuntime(prev => ({
+            ...prev,
+            [nodeId]: {
+                progress: prev[nodeId]?.progress ?? GENERATION_NODE_PROGRESS_START,
+                status: 'failed',
+                message,
+            },
+        }));
+        setBoardElements(boardId, prev => prev.map(el => (
+            el.id === nodeId && el.type === 'generationNode'
+                ? {
+                    ...el,
+                    progress: generationNodeRuntime[nodeId]?.progress ?? el.progress,
+                    status: 'failed',
+                    message,
+                    name: 'Generation Failed',
+                }
+                : el
+        )), false);
+    }, [clearGenerationTimer, generationNodeRuntime, setBoardElements]);
+
+    const resolveGenerationNode = useCallback((boardId: string, nodeId: string, payload: {
+        href: string;
+        mimeType: string;
+        width: number;
+        height: number;
+        name?: string;
+    }) => {
+        clearGenerationTimer(nodeId);
+        setGenerationNodeRuntime(prev => {
+            const next = { ...prev };
+            delete next[nodeId];
+            return next;
+        });
+
+        commitBoardAction(boardId, prev => prev.flatMap(el => {
+            if (el.id !== nodeId || el.type !== 'generationNode') return [el];
+            const image: ImageElement = {
+                id: generateId(),
+                type: 'image',
+                name: payload.name || 'Generated Image',
+                x: el.x,
+                y: el.y,
+                width: payload.width,
+                height: payload.height,
+                href: payload.href,
+                mimeType: payload.mimeType,
+            };
+            generationAnchorByBoardRef.current[boardId] = {
+                x: image.x,
+                y: image.y,
+                width: image.width,
+                height: image.height,
+            };
+            return [image];
+        }));
+    }, [clearGenerationTimer, commitBoardAction]);
 
     const handleAddImageElement = useCallback(async (file: File) => {
         if (!file.type.startsWith('image/')) {
@@ -1408,17 +1181,24 @@ const App: React.FC = () => {
                     idsToDrag.add(selectableElement.id);
                 }
 
-                 const initialPositions = new Map<string, {x: number, y: number} | Point[]>();
+                const initialPositions = new Map<string, {x: number, y: number} | Point[]>();
                 elementsRef.current.forEach(el => {
                     if (idsToDrag.has(el.id)) {
                          if (el.type !== 'path' && el.type !== 'arrow' && el.type !== 'line') {
                             initialPositions.set(el.id, { x: el.x, y: el.y });
-                        } else {
+                         } else {
                             initialPositions.set(el.id, el.points);
-                        }
+                         }
                     }
                 });
                 dragStartElementPositions.current = initialPositions;
+                dragSessionRef.current = {
+                    movingElementIds: idsToDrag,
+                    startPositions: initialPositions,
+                };
+                dragOffsetRef.current = { dx: 0, dy: 0 };
+                dragPreviewRef.current = { movingElementIds: idsToDrag, dx: 0, dy: 0 };
+                setDragPreview({ movingElementIds: idsToDrag, dx: 0, dy: 0 });
 
             } else {
                 setSelectedElementIds([]);
@@ -1428,16 +1208,16 @@ const App: React.FC = () => {
         }
     };
 
-    const handleMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
+    const processMouseMove = (snapshot: MouseMoveSnapshot) => {
         if (!interactionMode.current) return;
-        const point = getCanvasPoint(e.clientX, e.clientY);
+        const point = getCanvasPoint(snapshot.clientX, snapshot.clientY);
         const startCanvasPoint = getCanvasPoint(startPoint.current.x, startPoint.current.y);
 
         if (interactionMode.current === 'erase') {
             const eraseRadius = drawingOptions.strokeWidth / zoom;
             const idsToDelete = new Set<string>();
 
-            elements.forEach(el => {
+            elementsRef.current.forEach(el => {
                 if (el.type === 'path') {
                     for (let i = 0; i < el.points.length - 1; i++) {
                         const distance = Math.hypot(point.x - el.points[i].x, point.y - el.points[i].y);
@@ -1500,7 +1280,7 @@ const App: React.FC = () => {
             if (handle.includes('l')) { width = originalCropBox.width - dx; x = originalCropBox.x + dx; }
             if (handle.includes('b')) { height = originalCropBox.height + dy; }
             if (handle.includes('t')) { height = originalCropBox.height - dy; y = originalCropBox.y + dy; }
-            
+
             if (x < originalElement.x) {
                 width += x - originalElement.x;
                 x = originalElement.x;
@@ -1529,13 +1309,12 @@ const App: React.FC = () => {
             return;
         }
 
-
-        switch(interactionMode.current) {
+        switch (interactionMode.current) {
             case 'pan': {
-                const dx = e.clientX - startPoint.current.x;
-                const dy = e.clientY - startPoint.current.y;
+                const dx = snapshot.clientX - startPoint.current.x;
+                const dy = snapshot.clientY - startPoint.current.y;
                 updateActiveBoard(b => ({ ...b, panOffset: { x: b.panOffset.x + dx, y: b.panOffset.y + dy } }));
-                startPoint.current = { x: e.clientX, y: e.clientY };
+                startPoint.current = { x: snapshot.clientX, y: snapshot.clientY };
                 break;
             }
             case 'draw': {
@@ -1554,15 +1333,15 @@ const App: React.FC = () => {
                 break;
             }
             case 'drawShape': {
-                 if (currentDrawingElementId.current) {
+                if (currentDrawingElementId.current) {
                     setElements(prev => prev.map(el => {
                         if (el.id === currentDrawingElementId.current && el.type === 'shape') {
                             let newWidth = Math.abs(point.x - startCanvasPoint.x);
                             let newHeight = Math.abs(point.y - startCanvasPoint.y);
                             let newX = Math.min(point.x, startCanvasPoint.x);
                             let newY = Math.min(point.y, startCanvasPoint.y);
-                            
-                            if (e.shiftKey) {
+
+                            if (snapshot.shiftKey) {
                                 if (el.shapeType === 'rectangle' || el.shapeType === 'circle') {
                                     const side = Math.max(newWidth, newHeight);
                                     newWidth = side;
@@ -1570,12 +1349,12 @@ const App: React.FC = () => {
                                 } else if (el.shapeType === 'triangle') {
                                     newHeight = newWidth * (Math.sqrt(3) / 2);
                                 }
-                                
+
                                 if (point.x < startCanvasPoint.x) newX = startCanvasPoint.x - newWidth;
                                 if (point.y < startCanvasPoint.y) newY = startCanvasPoint.y - newHeight;
                             }
 
-                            return {...el, x: newX, y: newY, width: newWidth, height: newHeight};
+                            return { ...el, x: newX, y: newY, width: newWidth, height: newHeight };
                         }
                         return el;
                     }), false);
@@ -1607,17 +1386,16 @@ const App: React.FC = () => {
             case 'dragElements': {
                 const dx = point.x - startCanvasPoint.x;
                 const dy = point.y - startCanvasPoint.y;
-                
-                const movingElementIds = Array.from(dragStartElementPositions.current.keys());
-                const movingElements = elements.filter(el => movingElementIds.includes(el.id));
-                const otherElements = elements.filter(el => !movingElementIds.includes(el.id));
+                const dragSession = dragSessionRef.current;
+                const movingElementIds = dragSession?.movingElementIds ?? new Set(Array.from(dragStartElementPositions.current.keys()));
+                const movingElements = elementsRef.current.filter(el => movingElementIds.has(el.id));
+                const otherElements = elementsRef.current.filter(el => !movingElementIds.has(el.id));
                 const snapThresholdCanvas = SNAP_THRESHOLD / zoom;
 
                 let finalDx = dx;
                 let finalDy = dy;
                 let activeGuides: Guide[] = [];
 
-                // Alignment Snapping
                 const getSnapPoints = (bounds: Rect) => ({
                     v: [bounds.x, bounds.x + bounds.width / 2, bounds.x + bounds.width],
                     h: [bounds.y, bounds.y + bounds.height / 2, bounds.y + bounds.height],
@@ -1625,36 +1403,33 @@ const App: React.FC = () => {
 
                 const staticSnapPoints = { v: new Set<number>(), h: new Set<number>() };
                 otherElements.forEach(el => {
-                    const bounds = getElementBounds(el);
+                    const bounds = getElementBounds(el, elementsRef.current);
                     getSnapPoints(bounds).v.forEach(p => staticSnapPoints.v.add(p));
                     getSnapPoints(bounds).h.forEach(p => staticSnapPoints.h.add(p));
                 });
-                
+
                 let bestSnapX = { dist: Infinity, val: finalDx, guide: null as Guide | null };
                 let bestSnapY = { dist: Infinity, val: finalDy, guide: null as Guide | null };
-                
+
                 movingElements.forEach(movingEl => {
                     const startPos = dragStartElementPositions.current.get(movingEl.id);
                     if (!startPos) return;
 
                     let movingBounds: Rect;
-                     if (movingEl.type !== 'path' && movingEl.type !== 'arrow' && movingEl.type !== 'line') {
-                        movingBounds = getElementBounds({...movingEl, x: (startPos as Point).x, y: (startPos as Point).y });
-                    } else { // path or arrow or line
-                        if (movingEl.type === 'arrow' || movingEl.type === 'line') {
-                            movingBounds = getElementBounds({...movingEl, points: startPos as [Point, Point]});
-                        } else {
-                            movingBounds = getElementBounds({...movingEl, points: startPos as Point[]});
-                        }
+                    if (movingEl.type !== 'path' && movingEl.type !== 'arrow' && movingEl.type !== 'line') {
+                        movingBounds = getElementBounds({ ...movingEl, x: (startPos as Point).x, y: (startPos as Point).y }, elementsRef.current);
+                    } else if (movingEl.type === 'arrow' || movingEl.type === 'line') {
+                        movingBounds = getElementBounds({ ...movingEl, points: startPos as [Point, Point] }, elementsRef.current);
+                    } else {
+                        movingBounds = getElementBounds({ ...movingEl, points: startPos as Point[] }, elementsRef.current);
                     }
 
                     const movingSnapPoints = getSnapPoints(movingBounds);
-
                     movingSnapPoints.v.forEach(p => {
                         staticSnapPoints.v.forEach(staticP => {
                             const dist = Math.abs((p + finalDx) - staticP);
                             if (dist < snapThresholdCanvas && dist < bestSnapX.dist) {
-                                bestSnapX = { dist, val: staticP - p, guide: { type: 'v', position: staticP, start: movingBounds.y, end: movingBounds.y + movingBounds.height }};
+                                bestSnapX = { dist, val: staticP - p, guide: { type: 'v', position: staticP, start: movingBounds.y, end: movingBounds.y + movingBounds.height } };
                             }
                         });
                     });
@@ -1662,46 +1437,22 @@ const App: React.FC = () => {
                         staticSnapPoints.h.forEach(staticP => {
                             const dist = Math.abs((p + finalDy) - staticP);
                             if (dist < snapThresholdCanvas && dist < bestSnapY.dist) {
-                                bestSnapY = { dist, val: staticP - p, guide: { type: 'h', position: staticP, start: movingBounds.x, end: movingBounds.x + movingBounds.width }};
+                                bestSnapY = { dist, val: staticP - p, guide: { type: 'h', position: staticP, start: movingBounds.x, end: movingBounds.x + movingBounds.width } };
                             }
                         });
                     });
                 });
-                
+
                 if (bestSnapX.guide) { finalDx = bestSnapX.val; activeGuides.push(bestSnapX.guide); }
                 if (bestSnapY.guide) { finalDy = bestSnapY.val; activeGuides.push(bestSnapY.guide); }
-                
-                setAlignmentGuides(activeGuides);
 
-                setElements(prev => prev.map(el => {
-                    if (movingElementIds.includes(el.id)) {
-                        const startPos = dragStartElementPositions.current.get(el.id);
-                        if (!startPos) return el;
-                        
-                        if (el.type !== 'path' && el.type !== 'arrow' && el.type !== 'line') {
-                            return { ...el, x: (startPos as Point).x + finalDx, y: (startPos as Point).y + finalDy };
-                        }
-                        
-                        if (el.type === 'path') {
-                            const startPoints = startPos as Point[];
-                            const newPoints = startPoints.map(p => ({ x: p.x + finalDx, y: p.y + finalDy }));
-                            const updatedEl: PathElement = { ...el, points: newPoints };
-                            return updatedEl;
-                        } else if (el.type === 'arrow' || el.type === 'line') {
-                            const startPoints = startPos as [Point, Point];
-                            const newPoints: [Point, Point] = [
-                                { x: startPoints[0].x + finalDx, y: startPoints[0].y + finalDy },
-                                { x: startPoints[1].x + finalDx, y: startPoints[1].y + finalDy },
-                            ];
-                            const updatedEl = { ...el, points: newPoints };
-                            return updatedEl;
-                        }
-                    }
-                    return el;
-                }), false);
+                setAlignmentGuides(activeGuides);
+                dragOffsetRef.current = { dx: finalDx, dy: finalDy };
+                dragPreviewRef.current = { movingElementIds, dx: finalDx, dy: finalDy };
+                setDragPreview({ movingElementIds, dx: finalDx, dy: finalDy });
                 break;
             }
-             case 'selectBox': {
+            case 'selectBox': {
                 const newX = Math.min(point.x, startCanvasPoint.x);
                 const newY = Math.min(point.y, startCanvasPoint.y);
                 const newWidth = Math.abs(point.x - startCanvasPoint.x);
@@ -1710,6 +1461,21 @@ const App: React.FC = () => {
                 break;
             }
         }
+    };
+
+    const handleMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
+        if (!interactionMode.current) return;
+        e.preventDefault();
+        pendingMouseMoveRef.current = { clientX: e.clientX, clientY: e.clientY, shiftKey: e.shiftKey };
+        if (mouseMoveRafId.current !== null) return;
+        mouseMoveRafId.current = requestAnimationFrame(() => {
+            mouseMoveRafId.current = null;
+            const snapshot = pendingMouseMoveRef.current;
+            pendingMouseMoveRef.current = null;
+            if (snapshot) {
+                processMouseMove(snapshot);
+            }
+        });
     };
     
     const handleMouseUp = () => {
@@ -1736,7 +1502,35 @@ const App: React.FC = () => {
                 }).map(el => getSelectableElement(el.id, elements)?.id).filter((id): id is string => !!id);
                 setSelectedElementIds(prev => [...new Set([...prev, ...selectedIds])]);
                 setLassoPath(null);
-            } else if (['draw', 'drawShape', 'drawArrow', 'drawLine', 'dragElements', 'erase'].some(prefix => interactionMode.current?.startsWith(prefix)) || interactionMode.current.startsWith('resize-')) {
+            } else if (interactionMode.current === 'dragElements') {
+                const preview = dragPreviewRef.current;
+                const dx = preview?.dx ?? dragOffsetRef.current.dx;
+                const dy = preview?.dy ?? dragOffsetRef.current.dy;
+                const movingElementIds =
+                    preview?.movingElementIds ??
+                    dragSessionRef.current?.movingElementIds ??
+                    new Set(Array.from(dragStartElementPositions.current.keys()));
+                if ((dx !== 0 || dy !== 0) && movingElementIds.size > 0) {
+                    commitAction(prev => prev.map(el => {
+                        if (!movingElementIds.has(el.id)) return el;
+                        if (el.type !== 'path' && el.type !== 'arrow' && el.type !== 'line') {
+                            return { ...el, x: el.x + dx, y: el.y + dy };
+                        }
+
+                        if (el.type === 'path') {
+                            return { ...el, points: el.points.map(p => ({ x: p.x + dx, y: p.y + dy })) };
+                        }
+
+                        return {
+                            ...el,
+                            points: [
+                                { x: el.points[0].x + dx, y: el.points[0].y + dy },
+                                { x: el.points[1].x + dx, y: el.points[1].y + dy },
+                            ] as [Point, Point],
+                        };
+                    }));
+                }
+            } else if (['draw', 'drawShape', 'drawArrow', 'drawLine', 'erase', 'dragElements'].some(prefix => interactionMode.current?.startsWith(prefix)) || interactionMode.current.startsWith('resize-')) {
                  commitAction(els => els); // This effectively commits the current state to history
             }
         }
@@ -1749,7 +1543,52 @@ const App: React.FC = () => {
         cropStartInfo.current = null;
         setAlignmentGuides([]);
         dragStartElementPositions.current.clear();
+        dragSessionRef.current = null;
+        dragOffsetRef.current = { dx: 0, dy: 0 };
+        dragPreviewRef.current = null;
+        setDragPreview(null);
+        pendingMouseMoveRef.current = null;
+        if (mouseMoveRafId.current !== null) {
+            cancelAnimationFrame(mouseMoveRafId.current);
+            mouseMoveRafId.current = null;
+        }
     };
+
+    useEffect(() => {
+        processMouseMoveRef.current = processMouseMove;
+    }, [processMouseMove]);
+
+    useEffect(() => {
+        handleMouseUpRef.current = handleMouseUp;
+    }, [handleMouseUp]);
+
+    useEffect(() => {
+        const handleWindowMouseMove = (event: MouseEvent) => {
+            if (!interactionMode.current) return;
+            pendingMouseMoveRef.current = { clientX: event.clientX, clientY: event.clientY, shiftKey: event.shiftKey };
+            if (mouseMoveRafId.current !== null) return;
+            mouseMoveRafId.current = requestAnimationFrame(() => {
+                mouseMoveRafId.current = null;
+                const snapshot = pendingMouseMoveRef.current;
+                pendingMouseMoveRef.current = null;
+                if (snapshot) {
+                    processMouseMoveRef.current(snapshot);
+                }
+            });
+        };
+
+        const handleWindowMouseUp = () => {
+            if (!interactionMode.current) return;
+            handleMouseUpRef.current();
+        };
+
+        window.addEventListener('mousemove', handleWindowMouseMove);
+        window.addEventListener('mouseup', handleWindowMouseUp);
+        return () => {
+            window.removeEventListener('mousemove', handleWindowMouseMove);
+            window.removeEventListener('mouseup', handleWindowMouseUp);
+        };
+    }, []);
 
     const handleWheel = (e: React.WheelEvent<SVGSVGElement>) => {
         if (croppingState || editingElement) { e.preventDefault(); return; }
@@ -1757,28 +1596,43 @@ const App: React.FC = () => {
         const { clientX, clientY, deltaX, deltaY, ctrlKey } = e;
 
         if (ctrlKey || wheelAction === 'zoom') {
-            const zoomFactor = 1.05;
+            const zoomFactor = 1.12;
             const oldZoom = zoom;
             const newZoom = deltaY < 0 ? oldZoom * zoomFactor : oldZoom / zoomFactor;
-            const clampedZoom = Math.max(0.1, Math.min(newZoom, 10));
+            const clampedZoom = clamp(newZoom, MIN_ZOOM, MAX_ZOOM);
 
             const mousePoint = { x: clientX, y: clientY };
             const newPanX = mousePoint.x - (mousePoint.x - panOffset.x) * (clampedZoom / oldZoom);
             const newPanY = mousePoint.y - (mousePoint.y - panOffset.y) * (clampedZoom / oldZoom);
 
-            updateActiveBoard(b => ({ ...b, zoom: clampedZoom, panOffset: { x: newPanX, y: newPanY }}));
+            pendingWheelUpdate.current = { zoom: clampedZoom, panOffset: { x: newPanX, y: newPanY } };
 
         } else { // Panning (wheelAction === 'pan' and no ctrlKey)
-            updateActiveBoard(b => ({ ...b, panOffset: { x: b.panOffset.x - deltaX, y: b.panOffset.y - deltaY }}));
+            pendingWheelUpdate.current = { zoom, panOffset: { x: panOffset.x - deltaX, y: panOffset.y - deltaY } };
+        }
+
+        if (wheelRafId.current === null) {
+            wheelRafId.current = requestAnimationFrame(() => {
+                if (pendingWheelUpdate.current) {
+                    const { zoom: nextZoom, panOffset: nextPan } = pendingWheelUpdate.current;
+                    updateActiveBoard(b => ({ ...b, zoom: nextZoom, panOffset: nextPan }));
+                    pendingWheelUpdate.current = null;
+                }
+                wheelRafId.current = null;
+            });
         }
     };
 
     const handleDeleteElement = (id: string) => {
+        const target = elementsRef.current.find(el => el.id === id);
         commitAction(prev => {
             const idsToDelete = new Set([id]);
             getDescendants(id, prev).forEach(desc => idsToDelete.add(desc.id));
             return prev.filter(el => !idsToDelete.has(el.id));
         });
+        if (target?.type === 'generationNode') {
+            clearGenerationRuntime([id]);
+        }
         setSelectedElementIds(prev => prev.filter(selId => selId !== id));
     };
 
@@ -1813,6 +1667,8 @@ const App: React.FC = () => {
                          return { ...el, id: newId, x: el.x + dx, y: el.y + dy };
                     case 'video':
                         return { ...el, id: newId, x: el.x + dx, y: el.y + dy };
+                    case 'generationNode':
+                        return { ...el, id: newId, x: el.x + dx, y: el.y + dy };
                 }
             });
             
@@ -1830,6 +1686,7 @@ const App: React.FC = () => {
                     case 'line': return { ...el, parentId };
                     case 'group': return { ...el, parentId };
                     case 'video': return { ...el, parentId };
+                    case 'generationNode': return { ...el, parentId };
                 }
             });
             
@@ -1845,169 +1702,6 @@ const App: React.FC = () => {
         document.body.appendChild(link);
         link.click();
         document.body.removeChild(link);
-    };
-
-    const resolveImageSize = (dataUrl: string, fallback: { width: number; height: number }): Promise<{ width: number; height: number }> =>
-        new Promise((resolve) => {
-            const img = new Image();
-            img.onload = () => resolve({ width: img.width, height: img.height });
-            img.onerror = () => resolve(fallback);
-            img.src = dataUrl;
-        });
-
-    const insertImageAgentResult = async (
-        source: ImageElement,
-        dataUrl: string,
-        nameSuffix: string,
-        resizeByScale?: number,
-        outputMimeType?: string
-    ) => {
-        const rawSize = await resolveImageSize(dataUrl, { width: source.width, height: source.height });
-        const scale = resizeByScale && resizeByScale > 0 ? resizeByScale : 1;
-        const width = Math.max(1, rawSize.width / scale);
-        const height = Math.max(1, rawSize.height / scale);
-
-        const newImage: ImageElement = {
-            id: generateId(),
-            type: 'image',
-            name: `${source.name || 'Image'} / ${nameSuffix}`,
-            x: source.x + 24,
-            y: source.y + 24,
-            width,
-            height,
-            href: dataUrl,
-            mimeType: outputMimeType || source.mimeType,
-        };
-
-        commitAction(prev => [...prev, newImage]);
-        setSelectedElementIds([newImage.id]);
-    };
-
-    const handleSplitImageWithBanana = async (element: ImageElement) => {
-        try {
-            setIsLoading(true);
-            setError(null);
-            setProgressMessage('BANANA is splitting the image into layers...');
-
-            const layers = await splitImageByBanana({
-                href: element.href,
-                mimeType: element.mimeType,
-            });
-
-            const normalizedLayers = await Promise.all(
-                layers.map(async (layer) => {
-                    if (layer.width > 0 && layer.height > 0) return layer;
-                    const size = await resolveImageSize(layer.dataUrl, { width: element.width, height: element.height });
-                    return { ...layer, width: size.width, height: size.height };
-                })
-            );
-
-            const insertedIds: string[] = [];
-            const hideOriginalAfterSplit = true;
-            commitAction((prev) => {
-                const sourceIndex = prev.findIndex((el) => el.id === element.id);
-                const groupId = generateId();
-
-                const newLayerElements: ImageElement[] = normalizedLayers.map((layer, idx) => {
-                    const id = generateId();
-                    insertedIds.push(id);
-                    return {
-                        id,
-                        type: 'image',
-                        name: `${element.name || 'Image'} / ${layer.name || `Layer ${idx + 1}`}`,
-                        x: element.x + layer.offsetX,
-                        y: element.y + layer.offsetY,
-                        width: layer.width || element.width,
-                        height: layer.height || element.height,
-                        href: layer.dataUrl,
-                        mimeType: 'image/png',
-                        parentId: groupId,
-                    };
-                });
-
-                const minX = Math.min(...newLayerElements.map(layer => layer.x));
-                const minY = Math.min(...newLayerElements.map(layer => layer.y));
-                const maxX = Math.max(...newLayerElements.map(layer => layer.x + layer.width));
-                const maxY = Math.max(...newLayerElements.map(layer => layer.y + layer.height));
-                const groupElement: GroupElement = {
-                    id: groupId,
-                    type: 'group',
-                    name: `${element.name || 'Image'} / Banana Group`,
-                    x: minX,
-                    y: minY,
-                    width: Math.max(1, maxX - minX),
-                    height: Math.max(1, maxY - minY),
-                };
-
-                const next = [...prev];
-                if (sourceIndex >= 0) {
-                    next.splice(sourceIndex + 1, 0, ...newLayerElements, groupElement);
-                } else {
-                    next.push(...newLayerElements, groupElement);
-                }
-                if (hideOriginalAfterSplit) {
-                    const idx = next.findIndex(el => el.id === element.id);
-                    if (idx >= 0) {
-                        next[idx] = { ...next[idx], isVisible: false };
-                    }
-                }
-                return next;
-            });
-
-            if (insertedIds.length > 0) {
-                setSelectedElementIds(insertedIds);
-                setProgressMessage(`BANANA created ${insertedIds.length} layers.`);
-            } else {
-                setProgressMessage('');
-            }
-        } catch (err) {
-            const error = err as Error;
-            setError(`BANANA split failed: ${error.message}`);
-        } finally {
-            setIsLoading(false);
-            setTimeout(() => setProgressMessage(''), 1200);
-        }
-    };
-
-    const handleUpscaleImageWithBanana = async (element: ImageElement) => {
-        try {
-            setIsLoading(true);
-            setError(null);
-            setProgressMessage('BANANA Agent 濮濓絽婀潻娑滎攽妤傛ɑ绔婚弨鎯с亣...');
-            const result = await runBananaImageAgent(
-                { href: element.href, mimeType: element.mimeType },
-                'upscale',
-                { scale: 2 }
-            );
-            await insertImageAgentResult(element, result.dataUrl, 'Upscaled x2', 2, result.mimeType);
-            setProgressMessage('Upscale completed.');
-        } catch (err) {
-            const error = err as Error;
-            setError(`BANANA upscale failed: ${error.message}`);
-        } finally {
-            setIsLoading(false);
-            setTimeout(() => setProgressMessage(''), 1200);
-        }
-    };
-
-    const handleRemoveBackgroundWithBanana = async (element: ImageElement) => {
-        try {
-            setIsLoading(true);
-            setError(null);
-            setProgressMessage('BANANA Agent 濮濓絽婀崢濠氭珟閼冲本娅?..');
-            const result = await runBananaImageAgent(
-                { href: element.href, mimeType: element.mimeType },
-                'remove-background'
-            );
-            await insertImageAgentResult(element, result.dataUrl, 'Background Removed', undefined, result.mimeType);
-            setProgressMessage('Background removal completed.');
-        } catch (err) {
-            const error = err as Error;
-            setError(`BANANA background removal failed: ${error.message}`);
-        } finally {
-            setIsLoading(false);
-            setTimeout(() => setProgressMessage(''), 1200);
-        }
     };
 
     const handleStartCrop = (element: ImageElement) => {
@@ -2092,48 +1786,40 @@ const App: React.FC = () => {
 
 
     const handleGenerate = async (promptOverride?: string, source: 'prompt' | 'right' = 'prompt') => {
-        let rawPrompt = (promptOverride ?? prompt).trim();
+        const rawPrompt = (promptOverride ?? prompt).trim();
         if (!rawPrompt) {
             setError('请输入提示词。');
             return;
         }
 
-        // 自动润色：如果开关开启且有文本 LLM 能力的 Key，则先润色
-        if (isAutoEnhanceEnabled && !promptOverride) {
-            try {
-                setProgressMessage('正在 LLM 润色提示词...');
-                const enhanced = await handleEnhancePrompt({ prompt: rawPrompt, mode: 'smart' });
-                if (enhanced?.enhancedPrompt?.trim()) {
-                    rawPrompt = enhanced.enhancedPrompt.trim();
-                }
-            } catch (e) {
-                console.warn('[Auto-Enhance] 润色失败，使用原始提示词:', e);
-            }
-        }
+        const boardId = activeBoardId;
+        const selectedIdsSnapshot = [...selectedElementIds];
+        const mentionedIdsSnapshot = [...mentionedElementIds];
+        const elementsSnapshot = [...elements];
 
-        // 预检：是否配置了对应能力的 API Key
-        const neededCapability: 'image' | 'video' = generationMode === 'video' ? 'video' : 'image';
-        const neededProvider = neededCapability === 'video'
-            ? inferProviderFromModel(modelPreference.videoModel)
-            : inferProviderFromModel(modelPreference.imageModel);
-        const hasKey = userApiKeys.some(k => {
-            const caps = k.capabilities?.length ? k.capabilities : [];
-            return caps.includes(neededCapability) && k.provider === neededProvider;
-        });
-        if (!hasKey) {
-            setError(`未找到可用于「${neededCapability === 'video' ? '视频' : '图片'}生成」的 ${neededProvider} API Key。请先到设置 → API 配置中添加。`);
+        const imageProfile = providerStore.getActiveProfile('image');
+        const imageModelId = providerStore.getActiveModelId('image');
+        if (!imageProfile || !imageProfile.apiKey?.trim()) {
+            setError('未找到可用于「图片生成」的 API 配置。请先到设置 → Provider 配置中添加。');
             setIsSettingsPanelOpen(true);
             return;
         }
+        if (!imageModelId) {
+            setError('未选择图片模型。请先到设置或底部栏选择一个模型。');
+            setIsSettingsPanelOpen(true);
+            return;
+        }
+        const imageProvider = imageProfile.provider;
 
-        setIsLoading(true);
+        beginLoading();
         setError(null);
-        setProgressMessage('正在准备生成...');
+        setProgressMessage('正在创建生成节点...');
 
         const getMimeFromDataUrl = (href: string) => {
             const match = href.match(/^data:([^;]+);base64,/i);
             return match?.[1] || 'image/png';
         };
+
         const effectivePrompt = activeCharacterLock
             ? `${activeCharacterLock.descriptor}\n\n${rawPrompt}`
             : rawPrompt;
@@ -2142,125 +1828,75 @@ const App: React.FC = () => {
             : [];
         const activeAttachments = source === 'right' ? chatAttachments : promptAttachments;
         const attachmentReferenceImages = activeAttachments.map(item => ({ href: item.href, mimeType: item.mimeType }));
-        const imageProvider = inferProviderFromModel(modelPreference.imageModel);
-        const videoProvider = inferProviderFromModel(modelPreference.videoModel);
         const supportsReferenceEditing = imageProvider === 'google';
-        const imageOutputName = generationMode === 'keyframe' ? 'Keyframe' : 'Generated Image';
+        const imageOutputName = 'Generated Image';
 
-        if (generationMode === 'video') {
-            try {
-                if (videoProvider !== 'google') {
-                    throw new Error('Current video generation only supports Google Veo models. Please configure a Google video API key in settings.');
-                }
-                const selectedElements = elements.filter(el => selectedElementIds.includes(el.id));
-                const imageElement = selectedElements.find(el => el.type === 'image') as ImageElement | undefined;
-                const attachmentImage = activeAttachments[0];
+        const selectedElements = elementsSnapshot.filter(
+            el => selectedIdsSnapshot.includes(el.id) && el.type !== 'generationNode'
+        );
+        const isEditing = selectedElements.length > 0;
+        const mentionedImageElements = mentionedIdsSnapshot
+            .map(id => elementsSnapshot.find(el => el.id === id))
+            .filter((el): el is ImageElement => !!el && el.type === 'image' && !selectedIdsSnapshot.includes(el.id));
 
-                // Collect @mentioned images as additional reference sources
-                const mentionedImages = mentionedElementIds
-                    .map(id => elements.find(el => el.id === id))
-                    .filter((el): el is ImageElement => !!el && el.type === 'image');
+        let generationNode: GenerationNodeElement | null = null;
 
-                // Priority: selected element > first @mentioned image > first attachment
-                const baseVideoReference = imageElement
-                    ? { href: imageElement.href, mimeType: imageElement.mimeType }
-                    : mentionedImages.length > 0
-                        ? { href: mentionedImages[0].href, mimeType: mentionedImages[0].mimeType }
-                        : attachmentImage
-                            ? { href: attachmentImage.href, mimeType: attachmentImage.mimeType }
-                            : undefined;
-                
-                if (selectedElementIds.length > 1 || (selectedElementIds.length === 1 && !imageElement)) {
-                    setError('For video generation, please select a single image or no elements.');
-                    setIsLoading(false);
-                    return;
-                }
-                
-                const { videoBlob, mimeType } = await generateVideo(
-                    effectivePrompt, 
-                    videoAspectRatio, 
-                    (message) => setProgressMessage(message), 
-                    baseVideoReference
-                );
-
-                setProgressMessage('Processing video...');
-                const videoUrl = URL.createObjectURL(videoBlob);
-                const video = document.createElement('video');
-                
-                video.onloadedmetadata = () => {
-                    if (!svgRef.current) return;
-                    
-                    let newWidth = video.videoWidth;
-                    let newHeight = video.videoHeight;
-                    const MAX_DIM = 800;
-                    if (newWidth > MAX_DIM || newHeight > MAX_DIM) {
-                        const ratio = newWidth / newHeight;
-                        if (ratio > 1) { // landscape
-                            newWidth = MAX_DIM;
-                            newHeight = MAX_DIM / ratio;
-                        } else { // portrait or square
-                            newHeight = MAX_DIM;
-                            newWidth = MAX_DIM * ratio;
-                        }
-                    }
-
-                    const svgBounds = svgRef.current.getBoundingClientRect();
-                    const screenCenter = { x: svgBounds.left + svgBounds.width / 2, y: svgBounds.top + svgBounds.height / 2 };
-                    const canvasPoint = getCanvasPoint(screenCenter.x, screenCenter.y);
-                    const x = canvasPoint.x - (newWidth / 2);
-                    const y = canvasPoint.y - (newHeight / 2);
-
-                    const newVideoElement: VideoElement = {
-                        id: generateId(), type: 'video', name: 'Generated Video',
-                        x, y,
-                        width: newWidth,
-                        height: newHeight,
-                        href: videoUrl,
-                        mimeType,
-                    };
-
-                    commitAction(prev => [...prev, newVideoElement]);
-                    setSelectedElementIds([newVideoElement.id]);
-                    setIsLoading(false);
-                };
-
-                video.onerror = () => {
-                    setError('Could not load generated video metadata.');
-                    setIsLoading(false);
-                };
-                
-                video.src = videoUrl;
-
-            } catch (err) {
-                 const error = err as Error; 
-                 setError(`Video generation failed: ${error.message}`); 
-                 console.error("Video generation failed:", error);
-                 setIsLoading(false);
+        const failNode = (message: string) => {
+            if (generationNode) {
+                markGenerationNodeFailed(boardId, generationNode.id, message);
             }
-            return;
-        }
+            setError(message);
+        };
 
+        const finalizeNodeImage = async (
+            result: { newImageBase64: string | null; newImageMimeType: string | null; textResponse: string | null },
+            fallbackMessage: string
+        ) => {
+            if (!generationNode) return;
+            if (!result.newImageBase64 || !result.newImageMimeType) {
+                failNode(result.textResponse || fallbackMessage);
+                return;
+            }
 
-        // IMAGE GENERATION LOGIC
+            const href = `data:${result.newImageMimeType};base64,${result.newImageBase64}`;
+            await new Promise<void>((resolve, reject) => {
+                const img = new Image();
+                img.onload = () => {
+                    resolveGenerationNode(boardId, generationNode!.id, {
+                        href,
+                        mimeType: result.newImageMimeType!,
+                        width: img.width,
+                        height: img.height,
+                        name: imageOutputName,
+                    });
+                    saveGenerationToHistory({
+                        name: imageOutputName,
+                        dataUrl: href,
+                        mimeType: result.newImageMimeType!,
+                        width: img.width,
+                        height: img.height,
+                        prompt: effectivePrompt,
+                    });
+                    resolve();
+                };
+                img.onerror = () => reject(new Error('Failed to load the generated image.'));
+                img.src = href;
+            });
+        };
+
         try {
-            const isEditing = selectedElementIds.length > 0;
-
-            // Collect @mention reference images (閸欘亜褰囬崶鍓у缁鍘撶槐鐙呯礉閹烘帡娅庡鎻掓躬 selection 娑擃厾娈?
-            const mentionedImageElements = mentionedElementIds
-                .map(id => elements.find(el => el.id === id))
-                .filter((el): el is ImageElement => !!el && el.type === 'image' && !selectedElementIds.includes(el.id));
-
             if (isEditing) {
                 if (!supportsReferenceEditing) {
                     setError('The current image model does not support whiteboard-based editing or compositing. Please switch to a Gemini or Imagen image model.');
                     return;
                 }
-                const selectedElements = elements.filter(el => selectedElementIds.includes(el.id));
+
                 const imageElements = selectedElements.filter(el => el.type === 'image') as ImageElement[];
                 const maskPaths = selectedElements.filter(el => el.type === 'path' && el.strokeOpacity && el.strokeOpacity < 1) as PathElement[];
 
-                // Inpainting logic: selection is ONLY one image and one or more mask paths
+                // Keep inpainting as an in-place edit flow.
                 if (imageElements.length === 1 && maskPaths.length > 0 && selectedElements.length === (1 + maskPaths.length)) {
+                    setProgressMessage('正在编辑选中图片...');
                     const baseImage = imageElements[0];
                     const maskData = await rasterizeMask(maskPaths, baseImage);
                     const result = await editImage(
@@ -2268,191 +1904,103 @@ const App: React.FC = () => {
                         effectivePrompt,
                         { href: maskData.href, mimeType: maskData.mimeType }
                     );
-                    
+
                     if (result.newImageBase64 && result.newImageMimeType) {
-                        const { newImageBase64, newImageMimeType } = result;
-
-                        const img = new Image();
-                        img.onload = () => {
-                            const maskPathIds = new Set(maskPaths.map(p => p.id));
-                            const nextDataUrl = `data:${newImageMimeType};base64,${newImageBase64}`;
-                            commitAction(prev => 
-                                prev.map(el => {
-                                    if (el.id === baseImage.id && el.type === 'image') {
-                                        return {
-                                            ...el,
-                                            href: nextDataUrl,
-                                            width: img.width,
-                                            height: img.height,
-                                        };
-                                    }
-                                    return el;
-                                }).filter(el => !maskPathIds.has(el.id))
-                            );
-                            setSelectedElementIds([baseImage.id]);
-                            saveGenerationToHistory({
-                                name: baseImage.name || 'Edited image',
-                                dataUrl: nextDataUrl,
-                                mimeType: newImageMimeType,
-                                width: img.width,
-                                height: img.height,
-                                prompt: effectivePrompt,
-                            });
-                        };
-                        img.onerror = () => setError('Failed to load the generated image.');
-                        img.src = `data:${newImageMimeType};base64,${newImageBase64}`;
-
-                    } else {
-                        setError(result.textResponse || 'Inpainting failed to produce an image.');
+                        const nextDataUrl = `data:${result.newImageMimeType};base64,${result.newImageBase64}`;
+                        await new Promise<void>((resolve, reject) => {
+                            const img = new Image();
+                            img.onload = () => {
+                                const maskPathIds = new Set(maskPaths.map(p => p.id));
+                                commitBoardAction(boardId, prev =>
+                                    prev
+                                        .map(el => {
+                                            if (el.id === baseImage.id && el.type === 'image') {
+                                                return {
+                                                    ...el,
+                                                    href: nextDataUrl,
+                                                    width: img.width,
+                                                    height: img.height,
+                                                };
+                                            }
+                                            return el;
+                                        })
+                                        .filter(el => !maskPathIds.has(el.id))
+                                );
+                                setSelectedElementIds([baseImage.id]);
+                                saveGenerationToHistory({
+                                    name: baseImage.name || 'Edited image',
+                                    dataUrl: nextDataUrl,
+                                    mimeType: result.newImageMimeType!,
+                                    width: img.width,
+                                    height: img.height,
+                                    prompt: effectivePrompt,
+                                });
+                                resolve();
+                            };
+                            img.onerror = () => reject(new Error('Failed to load the generated image.'));
+                            img.src = nextDataUrl;
+                        });
+                        return;
                     }
-                    return; // End execution for inpainting path
+
+                    setError(result.textResponse || 'Inpainting failed to produce an image.');
+                    return;
                 }
-                
-                // Regular edit/combine logic (append @mention refs at the end)
+
+                generationNode = createGenerationNode(boardId, effectivePrompt);
+                setProgressMessage('正在生成图片节点...');
+
                 const imagePromises = selectedElements.map(el => {
                     if (el.type === 'image') return Promise.resolve({ href: el.href, mimeType: el.mimeType });
-                    if (el.type === 'video') return Promise.reject(new Error("Cannot use video elements in image generation."));
+                    if (el.type === 'video') return Promise.reject(new Error('Cannot use video elements in image generation.'));
                     return rasterizeElement(el as Exclude<Element, ImageElement | VideoElement>);
                 });
                 const imagesToProcess = await Promise.all(imagePromises);
-
-                // Append @mentioned reference images
                 const mentionRefs = mentionedImageElements.map(el => ({ href: el.href, mimeType: el.mimeType }));
                 const result = await editImage(
                     [...imagesToProcess, ...mentionRefs, ...attachmentReferenceImages, ...characterReferenceImages],
                     effectivePrompt
                 );
+                await finalizeNodeImage(result, 'Generation failed to produce an image.');
+                return;
+            }
 
-                if (result.newImageBase64 && result.newImageMimeType) {
-                    const { newImageBase64, newImageMimeType } = result;
-                    
-                    const img = new Image();
-                    img.onload = () => {
-                        let minX = Infinity, minY = Infinity, maxX = -Infinity;
-                        selectedElements.forEach(el => {
-                            const bounds = getElementBounds(el);
-                            minX = Math.min(minX, bounds.x);
-                            minY = Math.min(minY, bounds.y);
-                            maxX = Math.max(maxX, bounds.x + bounds.width);
-                        });
-                        const x = maxX + 20;
-                        const y = minY;
-                        
-                        const newImage: ImageElement = {
-                            id: generateId(), type: 'image', x, y, name: imageOutputName,
-                            width: img.width, height: img.height,
-                            href: `data:${newImageMimeType};base64,${newImageBase64}`, mimeType: newImageMimeType,
-                        };
-                        commitAction(prev => [...prev, newImage]);
-                        setSelectedElementIds([newImage.id]);
-                        saveGenerationToHistory({
-                            name: newImage.name,
-                            dataUrl: newImage.href,
-                            mimeType: newImage.mimeType,
-                            width: newImage.width,
-                            height: newImage.height,
-                            prompt: effectivePrompt,
-                        });
-                    };
-                    img.onerror = () => setError('Failed to load the generated image.');
-                    img.src = `data:${newImageMimeType};base64,${newImageBase64}`;
-                } else {
-                    setError(result.textResponse || 'Generation failed to produce an image.');
-                }
-
-            } else if (mentionedImageElements.length > 0) {
+            if (mentionedImageElements.length > 0) {
                 if (!supportsReferenceEditing) {
                     setError('The current image model does not support @ reference image generation. Please switch to a Gemini or Imagen image model.');
                     return;
                 }
-                // No canvas selection, but user @mentioned image elements 閿?use editImage as reference-guided generation
-                setProgressMessage('Generating with reference images...');
+
+                generationNode = createGenerationNode(boardId, effectivePrompt);
+                setProgressMessage('正在基于引用图生成...');
                 const mentionRefs = mentionedImageElements.map(el => ({ href: el.href, mimeType: el.mimeType }));
                 const result = await editImage([...mentionRefs, ...attachmentReferenceImages, ...characterReferenceImages], effectivePrompt);
-
-                if (result.newImageBase64 && result.newImageMimeType) {
-                    const { newImageBase64, newImageMimeType } = result;
-                    const img = new Image();
-                    img.onload = () => {
-                        if (!svgRef.current) return;
-                        const svgBounds = svgRef.current.getBoundingClientRect();
-                        const screenCenter = { x: svgBounds.left + svgBounds.width / 2, y: svgBounds.top + svgBounds.height / 2 };
-                        const canvasPoint = getCanvasPoint(screenCenter.x, screenCenter.y);
-                        const x = canvasPoint.x - (img.width / 2);
-                        const y = canvasPoint.y - (img.height / 2);
-                        const newImage: ImageElement = {
-                            id: generateId(), type: 'image', x, y, name: imageOutputName,
-                            width: img.width, height: img.height,
-                            href: `data:${newImageMimeType};base64,${newImageBase64}`, mimeType: newImageMimeType,
-                        };
-                        commitAction(prev => [...prev, newImage]);
-                        setSelectedElementIds([newImage.id]);
-                        saveGenerationToHistory({
-                            name: newImage.name,
-                            dataUrl: newImage.href,
-                            mimeType: newImage.mimeType,
-                            width: newImage.width,
-                            height: newImage.height,
-                            prompt: effectivePrompt,
-                        });
-                    };
-                    img.onerror = () => setError('Failed to load the generated image.');
-                    img.src = `data:${newImageMimeType};base64,${newImageBase64}`;
-                } else {
-                    setError(result.textResponse || 'Generation failed to produce an image.');
-                }
-
-            } else {
-                // Generate from scratch
-                const baseRefs = [...attachmentReferenceImages, ...characterReferenceImages];
-                if (baseRefs.length > 0 && !supportsReferenceEditing) {
-                    setError('The current image model does not support reference image generation. Please switch to a Gemini or Imagen image model.');
-                    return;
-                }
-                const result = baseRefs.length > 0
-                    ? await editImage(baseRefs, effectivePrompt)
-                    : await generateImageWithProvider(
-                        effectivePrompt,
-                        modelPreference.imageModel,
-                        getPreferredApiKey('image', imageProvider)
-                    );
-
-                if (result.newImageBase64 && result.newImageMimeType) {
-                    const { newImageBase64, newImageMimeType } = result;
-                    
-                    const img = new Image();
-                    img.onload = () => {
-                        if (!svgRef.current) return;
-                        const svgBounds = svgRef.current.getBoundingClientRect();
-                        const screenCenter = { x: svgBounds.left + svgBounds.width / 2, y: svgBounds.top + svgBounds.height / 2 };
-                        const canvasPoint = getCanvasPoint(screenCenter.x, screenCenter.y);
-                        const x = canvasPoint.x - (img.width / 2);
-                        const y = canvasPoint.y - (img.height / 2);
-                        
-                        const newImage: ImageElement = {
-                            id: generateId(), type: 'image', x, y, name: imageOutputName,
-                            width: img.width, height: img.height,
-                            href: `data:${newImageMimeType};base64,${newImageBase64}`, mimeType: newImageMimeType,
-                        };
-                        commitAction(prev => [...prev, newImage]);
-                        setSelectedElementIds([newImage.id]);
-                        saveGenerationToHistory({
-                            name: newImage.name,
-                            dataUrl: newImage.href,
-                            mimeType: newImage.mimeType,
-                            width: newImage.width,
-                            height: newImage.height,
-                            prompt: effectivePrompt,
-                        });
-                    };
-                    img.onerror = () => setError('Failed to load the generated image.');
-                    img.src = `data:${newImageMimeType};base64,${newImageBase64}`;
-                } else { 
-                    setError(result.textResponse || 'Generation failed to produce an image.'); 
-                }
+                await finalizeNodeImage(result, 'Generation failed to produce an image.');
+                return;
             }
+
+            const baseRefs = [...attachmentReferenceImages, ...characterReferenceImages];
+            if (baseRefs.length > 0 && !supportsReferenceEditing) {
+                setError('The current image model does not support reference image generation. Please switch to a Gemini or Imagen image model.');
+                return;
+            }
+
+            generationNode = createGenerationNode(boardId, effectivePrompt);
+            setProgressMessage(baseRefs.length > 0 ? '正在基于参考图生成...' : '正在生成图片...');
+            const result = baseRefs.length > 0
+                ? await editImage(baseRefs, effectivePrompt)
+                : await generateImageWithProvider(
+                    effectivePrompt,
+                    imageModelId,
+                    {
+                        apiKey: imageProfile.apiKey,
+                        baseUrl: providerStore.getEffectiveBaseUrl(imageProfile, 'image') || undefined,
+                    }
+                );
+
+            await finalizeNodeImage(result, 'Generation failed to produce an image.');
         } catch (err) {
-            const error = err as Error; 
+            const error = err as Error;
             let friendlyMessage = `生成出错: ${error.message}`;
 
             if (error.message && (error.message.includes('API_KEY_INVALID') || error.message.includes('API key not valid'))) {
@@ -2463,27 +2011,14 @@ const App: React.FC = () => {
                 friendlyMessage = '未配置 API Key。请先打开设置 → API 配置，添加你的 API Key。';
             }
 
-            setError(friendlyMessage); 
-            console.error("Generation failed:", error);
-        } finally { 
-            setIsLoading(false); 
-        }
-    };
-
-    const handleRunNodeWorkflow = async (opts: { autoEnhance: boolean; enhanceMode: PromptEnhanceMode; stylePreset?: string }) => {
-        let finalPrompt = prompt;
-        if (opts.autoEnhance && prompt.trim()) {
-            const enhanced = await handleEnhancePrompt({
-                prompt,
-                mode: opts.enhanceMode,
-                stylePreset: opts.stylePreset,
-            });
-            if (enhanced.enhancedPrompt?.trim()) {
-                finalPrompt = enhanced.enhancedPrompt.trim();
-                setPrompt(finalPrompt);
+            if (generationNode) {
+                markGenerationNodeFailed(boardId, generationNode.id, friendlyMessage);
             }
+            setError(friendlyMessage);
+            console.error('Generation failed:', error);
+        } finally {
+            endLoading();
         }
-        await handleGenerate(finalPrompt);
     };
 
     const handleCanvasImageDragStart = useCallback((image: ImageElement, e: React.DragEvent<SVGGElement>) => {
@@ -2506,16 +2041,16 @@ const App: React.FC = () => {
         if (e.dataTransfer.files && e.dataTransfer.files[0]) { handleAddImageElement(e.dataTransfer.files[0]); }
     }, [handleAddImageElement]);
 
-    const handlePropertyChange = (elementId: string, updates: Partial<Element>) => {
+    const handlePropertyChange = useCallback((elementId: string, updates: Partial<Element>) => {
         commitAction(prev => prev.map(el => {
             if (el.id === elementId) {
                  return { ...el, ...updates };
             }
             return el;
         }));
-    };
+    }, [commitAction]);
 
-     const handleLayerAction = (elementId: string, action: 'front' | 'back' | 'forward' | 'backward') => {
+     const handleLayerAction = useCallback((elementId: string, action: 'front' | 'back' | 'forward' | 'backward') => {
         commitAction(prev => {
             const elementsCopy = [...prev];
             const index = elementsCopy.findIndex(el => el.id === elementId);
@@ -2537,7 +2072,7 @@ const App: React.FC = () => {
             return elementsCopy;
         });
         setContextMenu(null);
-    };
+    }, [commitAction]);
     
     const handleRasterizeSelection = async () => {
         const elementsToRasterize = elements.filter(
@@ -2547,7 +2082,7 @@ const App: React.FC = () => {
         if (elementsToRasterize.length === 0) return;
 
         setContextMenu(null);
-        setIsLoading(true);
+        beginLoading();
         setError(null);
 
         try {
@@ -2585,7 +2120,7 @@ const App: React.FC = () => {
             setError(`Failed to rasterize selection: ${error.message}`);
             console.error(err);
         } finally {
-            setIsLoading(false);
+            endLoading();
         }
     };
 
@@ -2655,7 +2190,8 @@ const App: React.FC = () => {
     }, [handleAddImageElement]);
 
     const getSelectionBounds = useCallback((selectionIds: string[]): Rect => {
-        const selectedElements = elementsRef.current.filter(el => selectionIds.includes(el.id));
+        const selectionSet = new Set(selectionIds);
+        const selectedElements = elementsRef.current.filter(el => selectionSet.has(el.id));
         if (selectedElements.length === 0) return { x: 0, y: 0, width: 0, height: 0 };
 
         let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
@@ -2669,69 +2205,6 @@ const App: React.FC = () => {
 
         return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
     }, []);
-
-    const handleAlignSelection = (alignment: 'left' | 'center' | 'right' | 'top' | 'middle' | 'bottom') => {
-        const selectedElements = elementsRef.current.filter(el => selectedElementIds.includes(el.id));
-        if (selectedElements.length < 2) return;
-    
-        const selectionBounds = getSelectionBounds(selectedElementIds);
-        const { x: minX, y: minY, width, height } = selectionBounds;
-        const maxX = minX + width;
-        const maxY = minY + height;
-    
-        const selectionCenterX = minX + width / 2;
-        const selectionCenterY = minY + height / 2;
-    
-        commitAction(prev => {
-            const elementsToUpdate = new Map<string, { dx: number; dy: number }>();
-
-            selectedElements.forEach(el => {
-                const bounds = getElementBounds(el, prev);
-                let dx = 0;
-                let dy = 0;
-        
-                switch (alignment) {
-                    case 'left':   dx = minX - bounds.x; break;
-                    case 'center': dx = selectionCenterX - (bounds.x + bounds.width / 2); break;
-                    case 'right':  dx = maxX - (bounds.x + bounds.width); break;
-                    case 'top':    dy = minY - bounds.y; break;
-                    case 'middle': dy = selectionCenterY - (bounds.y + bounds.height / 2); break;
-                    case 'bottom': dy = maxY - (bounds.y + bounds.height); break;
-                }
-        
-                if (dx !== 0 || dy !== 0) {
-                    const elementsToMove = [el, ...getDescendants(el.id, prev)];
-                    elementsToMove.forEach(elementToMove => {
-                        if (!elementsToUpdate.has(elementToMove.id)) {
-                            elementsToUpdate.set(elementToMove.id, { dx, dy });
-                        }
-                    });
-                }
-            });
-            return prev.map((el): Element => {
-                const delta = elementsToUpdate.get(el.id);
-                if (!delta) {
-                    return el;
-                }
-
-                const { dx, dy } = delta;
-                
-                switch (el.type) {
-                    case 'image':
-                    case 'shape':
-                    case 'text':
-                    case 'group':
-                    case 'video':
-                        return { ...el, x: el.x + dx, y: el.y + dy };
-                    case 'arrow':
-                    case 'line':
-                        return { ...el, points: el.points.map(p => ({ x: p.x + dx, y: p.y + dy })) as [Point, Point] };
-                    case 'path':
-                        return { ...el, points: el.points.map(p => ({ x: p.x + dx, y: p.y + dy })) };
-                }
-            });
-        });
-    };
 
     const isElementVisible = useCallback((element: Element, allElements: Element[]): boolean => {
         if (element.isVisible === false) return false;
@@ -2755,13 +2228,13 @@ const App: React.FC = () => {
     else if (['draw', 'erase', 'rectangle', 'circle', 'triangle', 'arrow', 'line', 'text', 'highlighter', 'lasso'].includes(activeTool)) cursor = 'crosshair';
 
     // Board Management
-    const handleAddBoard = () => {
+    const handleAddBoard = useCallback(() => {
         const newBoard = createNewBoard(`Board ${boards.length + 1}`);
         setBoards(prev => [...prev, newBoard]);
         setActiveBoardId(newBoard.id);
-    };
+    }, [boards.length]);
 
-    const handleDuplicateBoard = (boardId: string) => {
+    const handleDuplicateBoard = useCallback((boardId: string) => {
         const boardToDuplicate = boards.find(b => b.id === boardId);
         if (!boardToDuplicate) return;
         const newBoard = {
@@ -2773,20 +2246,53 @@ const App: React.FC = () => {
         };
         setBoards(prev => [...prev, newBoard]);
         setActiveBoardId(newBoard.id);
-    };
+    }, [boards]);
     
-    const handleDeleteBoard = (boardId: string) => {
+    const handleDeleteBoard = useCallback((boardId: string) => {
         if (boards.length <= 1) return; // Can't delete the last board
+        const boardToDelete = boards.find(board => board.id === boardId);
+        const runtimeNodeIds = boardToDelete?.elements.filter(el => el.type === 'generationNode').map(el => el.id) ?? [];
+        clearGenerationRuntime(runtimeNodeIds);
+        delete generationAnchorByBoardRef.current[boardId];
         const nextBoards = boards.filter(board => board.id !== boardId);
         setBoards(nextBoards);
         if (activeBoardId === boardId && nextBoards.length > 0) {
             setActiveBoardId(nextBoards[0].id);
         }
-    };
+    }, [activeBoardId, boards, clearGenerationRuntime]);
     
-    const handleRenameBoard = (boardId: string, name: string) => {
+    const handleRenameBoard = useCallback((boardId: string, name: string) => {
         setBoards(prev => prev.map(b => b.id === boardId ? { ...b, name } : b));
-    };
+    }, []);
+    const handleReorderLayers = useCallback((draggedId: string, targetId: string, position: 'before' | 'after') => {
+        commitAction(prev => {
+            const newElements = [...prev];
+            const draggedIndex = newElements.findIndex(el => el.id === draggedId);
+            if (draggedIndex === -1) return prev;
+
+            const [draggedItem] = newElements.splice(draggedIndex, 1);
+            const targetIndex = newElements.findIndex(el => el.id === targetId);
+            if (targetIndex === -1) {
+                newElements.push(draggedItem);
+                return newElements;
+            }
+
+            const finalIndex = position === 'before' ? targetIndex : targetIndex + 1;
+            newElements.splice(finalIndex, 0, draggedItem);
+            return newElements;
+        });
+    }, [commitAction]);
+    const handleToggleElementVisibilityInSidebar = useCallback((id: string) => {
+        const element = elementsRef.current.find(el => el.id === id);
+        handlePropertyChange(id, { isVisible: !(element?.isVisible ?? true) });
+    }, [handlePropertyChange]);
+    const handleToggleElementLockInSidebar = useCallback((id: string) => {
+        const element = elementsRef.current.find(el => el.id === id);
+        handlePropertyChange(id, { isLocked: !(element?.isLocked ?? false) });
+    }, [handlePropertyChange]);
+    const handleRenameElementInSidebar = useCallback((id: string, name: string) => {
+        handlePropertyChange(id, { name });
+    }, [handlePropertyChange]);
 
     const generateBoardThumbnail = useCallback((elements: Element[], bgColor: string): string => {
          const THUMB_WIDTH = 120;
@@ -2833,6 +2339,79 @@ const App: React.FC = () => {
         const fullSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="${THUMB_WIDTH}" height="${THUMB_HEIGHT}"><rect width="100%" height="100%" fill="${bgColor}" /><g transform="translate(${dx} ${dy}) scale(${scale})">${svgContent}</g></svg>`;
         return `data:image/svg+xml;base64,${btoa(unescape(encodeURIComponent(fullSvg)))}`;
     }, []);
+    const boardThumbnailGenerator = useCallback((elements: Board['elements']) => generateBoardThumbnail(elements, canvasBackgroundColor), [canvasBackgroundColor, generateBoardThumbnail]);
+    const handleGenerateRef = useRef(handleGenerate);
+    useEffect(() => {
+        handleGenerateRef.current = handleGenerate;
+    }, [handleGenerate]);
+    const handlePromptBarGenerate = useCallback(() => {
+        handleGenerateRef.current(undefined, 'prompt');
+    }, []);
+    const promptBarProps = useMemo(() => ({
+        t,
+        theme: resolvedTheme,
+        compactMode: chromeMetrics.isTablet,
+        embedded: true,
+        prompt,
+        setPrompt,
+        onGenerate: handlePromptBarGenerate,
+        isLoading,
+        isSelectionActive,
+        selectedElementCount: selectedElementIds.length,
+        userEffects,
+        onAddUserEffect: handleAddUserEffect,
+        onDeleteUserEffect: handleDeleteUserEffect,
+        imageAspectRatio,
+        imageResolution,
+        setImageAspectRatio,
+        setImageResolution,
+        selectedImageModel: selectedImageModel || undefined,
+        imageModelOptions: providerStore.getAvailableModels('image').map(m => m.id),
+        onImageModelChange: (model: string) => providerStore.setActiveModel('image', model),
+        canvasElements: deferredElements,
+        attachments: promptAttachments,
+        onAddAttachments: handleAddPromptAttachmentFiles,
+        onRemoveAttachment: handleRemovePromptAttachment,
+        onMentionedElementIds: setMentionedElementIds,
+        onLockCharacterFromSelection: handleLockCharacterFromSelection,
+        canLockCharacter: !!selectedSingleImage,
+        characterLocks,
+        activeCharacterLockId,
+        onSetActiveCharacterLock: handleSetActiveCharacterLock,
+        imageProfiles: providerStore.profilesForCapability('image'),
+        activeImageProfileId: providerStore.selections.activeProfileIdByCapability.image ?? null,
+        onImageProfileChange: (id: string) => providerStore.setActiveProfile('image', id),
+    }), [
+        activeCharacterLockId,
+        canvasBackgroundColor,
+        characterLocks,
+        chromeMetrics.isTablet,
+        deferredElements,
+        handleAddPromptAttachmentFiles,
+        handleAddUserEffect,
+        handleDeleteUserEffect,
+        handleLockCharacterFromSelection,
+        handleRemovePromptAttachment,
+        handleSetActiveCharacterLock,
+        imageAspectRatio,
+        imageResolution,
+        isLoading,
+        isSelectionActive,
+        providerStore,
+        selectedImageModel,
+        prompt,
+        promptAttachments,
+        resolvedTheme,
+        selectedElementIds.length,
+        selectedSingleImage,
+        handlePromptBarGenerate,
+        setImageAspectRatio,
+        setImageResolution,
+        setMentionedElementIds,
+        setPrompt,
+        t,
+        userEffects,
+    ]);
 
     return (
         <div className="theme-aware w-screen h-screen flex flex-col font-sans" style={{ backgroundColor: themePalette.appBackground }} onDragOver={handleDragOver} onDrop={handleDrop}>
@@ -2847,7 +2426,7 @@ const App: React.FC = () => {
             )}
             <WorkspaceSidebar
                 isOpen={!isLayerMinimized}
-                onToggle={() => setIsLayerMinimized(prev => !prev)}
+                onToggle={handleToggleLayerSidebar}
                 outerGap={chromeMetrics.outerGap}
                 panelWidth={chromeMetrics.sidebarWidth}
                 boards={boards}
@@ -2857,37 +2436,20 @@ const App: React.FC = () => {
                 onRenameBoard={handleRenameBoard}
                 onDuplicateBoard={handleDuplicateBoard}
                 onDeleteBoard={handleDeleteBoard}
-                generateBoardThumbnail={(els) => generateBoardThumbnail(els, canvasBackgroundColor)}
-                elements={elements}
+                generateBoardThumbnail={boardThumbnailGenerator}
+                elements={deferredElements}
                 selectedElementIds={selectedElementIds}
-                onSelectElement={id => setSelectedElementIds(id ? [id] : [])}
-                onToggleVisibility={id => handlePropertyChange(id, { isVisible: !(elements.find(el => el.id === id)?.isVisible ?? true) })}
-                onToggleLock={id => handlePropertyChange(id, { isLocked: !(elements.find(el => el.id === id)?.isLocked ?? false) })}
-                onRenameElement={(id, name) => handlePropertyChange(id, { name })}
-                onReorder={(draggedId, targetId, position) => {
-                    commitAction(prev => {
-                        const newElements = [...prev];
-                        const draggedIndex = newElements.findIndex(el => el.id === draggedId);
-                        if (draggedIndex === -1) return prev;
-
-                        const [draggedItem] = newElements.splice(draggedIndex, 1);
-                        const targetIndex = newElements.findIndex(el => el.id === targetId);
-                        if (targetIndex === -1) {
-                            newElements.push(draggedItem);
-                            return newElements;
-                        }
-
-                        const finalIndex = position === 'before' ? targetIndex : targetIndex + 1;
-                        newElements.splice(finalIndex, 0, draggedItem);
-                        return newElements;
-                    });
-                }}
+                onSelectElement={handleSelectElementInSidebar}
+                onToggleVisibility={handleToggleElementVisibilityInSidebar}
+                onToggleLock={handleToggleElementLockInSidebar}
+                onRenameElement={handleRenameElementInSidebar}
+                onReorder={handleReorderLayers}
             />
             {/* New Right Panel (multi-function: generate + inspiration) */}
             <RightPanel
                 theme={resolvedTheme}
                 isMinimized={isInspirationMinimized}
-                onToggleMinimize={() => setIsInspirationMinimized(prev => !prev)}
+                onToggleMinimize={handleToggleInspirationSidebar}
                 outerGap={chromeMetrics.outerGap}
                 defaultWidth={chromeMetrics.rightPanelDefaultWidth}
                 minWidth={chromeMetrics.rightPanelMinWidth}
@@ -2895,20 +2457,14 @@ const App: React.FC = () => {
                 compactMode={chromeMetrics.isTablet}
                 library={assetLibrary}
                 generationHistory={generationHistory}
-                attachments={chatAttachments}
-                onRemove={(cat, id) => setAssetLibrary(prev => removeAsset(prev, cat, id))}
-                onRename={(cat, id, name) => setAssetLibrary(prev => renameAsset(prev, cat, id, name))}
-                onGenerate={(nextPrompt) => {
-                    setPrompt(nextPrompt);
-                    handleGenerate(nextPrompt, 'right');
-                }}
-                onAddAttachments={handleAddAttachmentFiles}
-                onRemoveAttachment={handleRemoveChatAttachment}
+                onRemove={handleRemoveFromLibrary}
+                onRename={handleRenameInLibrary}
+                promptBarProps={promptBarProps}
                 onWidthChange={setRightPanelWidth}
             />
             <CanvasSettings 
                 isOpen={isSettingsPanelOpen} 
-                onClose={() => setIsSettingsPanelOpen(false)} 
+                onClose={handleCloseSettings} 
                 language={language}
                 setLanguage={setLanguage}
                 themeMode={themeMode}
@@ -2916,14 +2472,12 @@ const App: React.FC = () => {
                 setThemeMode={setThemeMode}
                 wheelAction={wheelAction}
                 setWheelAction={setWheelAction}
-                userApiKeys={userApiKeys}
-                onAddApiKey={handleAddApiKey}
-                onDeleteApiKey={handleDeleteApiKey}
-                onSetDefaultApiKey={handleSetDefaultApiKey}
-                modelPreference={modelPreference}
-                setModelPreference={setModelPreference}
+                imageAspectRatio={imageAspectRatio}
+                imageResolution={imageResolution}
+                setImageAspectRatio={setImageAspectRatio}
+                setImageResolution={setImageResolution}
                 t={t}
-                apiConfigStore={apiConfigStore}
+                providerStore={providerStore}
                 clearKeysOnExit={clearKeysOnExit}
                 setClearKeysOnExit={setClearKeysOnExit}
             />
@@ -2942,22 +2496,22 @@ const App: React.FC = () => {
                 isCropping={!!croppingState}
                 onConfirmCrop={handleConfirmCrop}
                 onCancelCrop={handleCancelCrop}
-                onSettingsClick={() => setIsSettingsPanelOpen(true)}
-                onLayersClick={() => setIsLayerMinimized(prev => !prev)}
-                onBoardsClick={() => setIsLayerMinimized(prev => !prev)}
-                onAssetsClick={() => setIsInspirationMinimized(prev => !prev)}
+                onSettingsClick={handleOpenSettings}
+                onLayersClick={handleToggleLayerSidebar}
+                onBoardsClick={handleToggleLayerSidebar}
+                onAssetsClick={handleToggleInspirationSidebar}
                 onUndo={handleUndo}
                 onRedo={handleRedo}
                 isLayerPanelExpanded={!isLayerMinimized}
-                onHeightChange={() => { /* reserved for aligning external buttons under toolbar */ }}
-                onLeftChange={(left) => setToolbarLeft(left)}
+                onHeightChange={noop}
+                onLeftChange={setToolbarLeft}
                 canUndo={historyIndex > 0}
                 canRedo={historyIndex < history.length - 1}
             />
             {addAssetModal?.open && (
                 <AssetAddModal 
                     isOpen={addAssetModal.open}
-                    onClose={() => setAddAssetModal(null)}
+                    onClose={handleCloseAssetModal}
                     previewDataUrl={addAssetModal.dataUrl}
                     onConfirm={(category, name) => {
                         const newItem: AssetItem = {
@@ -2978,8 +2532,8 @@ const App: React.FC = () => {
             <div 
                 className="compact-canvas-stage flex-grow relative overflow-hidden"
                 style={{
-                    paddingRight: chromeMetrics.isTablet ? `${chromeMetrics.outerGap}px` : `${rightPanelWidth + chromeMetrics.promptSideInset}px`,
-                    paddingBottom: croppingState ? '0px' : `${chromeMetrics.canvasBottomInset}px`,
+                    paddingRight: chromeMetrics.isTablet ? `${chromeMetrics.outerGap}px` : `${rightPanelWidth + chromeMetrics.outerGap}px`,
+                    paddingBottom: croppingState ? '0px' : `${chromeMetrics.outerGap}px`,
                     transition: 'padding-right 0.35s cubic-bezier(0.4, 0, 0.2, 1), padding-bottom 0.35s cubic-bezier(0.4, 0, 0.2, 1)'
                 }}
             >
@@ -3017,61 +2571,115 @@ const App: React.FC = () => {
                     </defs>
                     <g transform={`translate(${panOffset.x}, ${panOffset.y}) scale(${zoom})`}>
                         <rect x={-panOffset.x/zoom} y={-panOffset.y/zoom} width={`calc(100% / ${zoom})`} height={`calc(100% / ${zoom})`} fill="url(#grid)" />
+                        {alignmentGuides.map((guide, idx) => (
+                            guide.type === 'v' ? (
+                                <line
+                                    key={`guide-v-${idx}`}
+                                    x1={guide.position}
+                                    x2={guide.position}
+                                    y1={guide.start}
+                                    y2={guide.end}
+                                    stroke="#3b82f6"
+                                    strokeWidth={1 / zoom}
+                                    pointerEvents="none"
+                                />
+                            ) : (
+                                <line
+                                    key={`guide-h-${idx}`}
+                                    x1={guide.start}
+                                    x2={guide.end}
+                                    y1={guide.position}
+                                    y2={guide.position}
+                                    stroke="#3b82f6"
+                                    strokeWidth={1 / zoom}
+                                    pointerEvents="none"
+                                />
+                            )
+                        ))}
                         
                         {elements.map(el => {
                             if (!isElementVisible(el, elements)) return null;
+
+                            const isDraggingPreview = !!dragPreview?.movingElementIds.has(el.id);
+                            const previewDx = isDraggingPreview ? dragPreview!.dx : 0;
+                            const previewDy = isDraggingPreview ? dragPreview!.dy : 0;
+                            const renderX = 'x' in el ? el.x + previewDx : 0;
+                            const renderY = 'y' in el ? el.y + previewDy : 0;
+                            const generationNodeScale = el.type === 'generationNode' ? clamp(1 / zoom, 1, 1.8) : 1;
+                            const generationNodeRenderWidth = el.type === 'generationNode' ? el.width * generationNodeScale : null;
+                            const generationNodeRenderHeight = el.type === 'generationNode' ? el.height * generationNodeScale : null;
+                            const generationNodeRenderX = el.type === 'generationNode' && generationNodeRenderWidth != null
+                                ? renderX - (generationNodeRenderWidth - el.width) / 2
+                                : renderX;
+                            const generationNodeRenderY = el.type === 'generationNode' && generationNodeRenderHeight != null
+                                ? renderY - (generationNodeRenderHeight - el.height) / 2
+                                : renderY;
 
                             const isSelected = selectedElementIds.includes(el.id);
                             let selectionComponent = null;
 
                             if (isSelected && !croppingState) {
-                                if (selectedElementIds.length > 1 || el.type === 'path' || el.type === 'arrow' || el.type === 'line' || el.type === 'group') {
+                                if (selectedElementIds.length > 1 || el.type === 'path' || el.type === 'arrow' || el.type === 'line' || el.type === 'group' || el.type === 'generationNode') {
                                      const bounds = getElementBounds(el, elements);
-                                     selectionComponent = <rect x={bounds.x} y={bounds.y} width={bounds.width} height={bounds.height} fill="none" stroke="rgb(59 130 246)" strokeWidth={2/zoom} strokeDasharray={`${6/zoom} ${4/zoom}`} pointerEvents="none" />
+                                     const displayBounds = el.type === 'generationNode'
+                                        ? {
+                                            x: generationNodeRenderX,
+                                            y: generationNodeRenderY,
+                                            width: generationNodeRenderWidth ?? bounds.width,
+                                            height: generationNodeRenderHeight ?? bounds.height,
+                                        }
+                                        : isDraggingPreview
+                                            ? { ...bounds, x: bounds.x + previewDx, y: bounds.y + previewDy }
+                                            : bounds;
+                                     selectionComponent = <rect x={displayBounds.x} y={displayBounds.y} width={displayBounds.width} height={displayBounds.height} fill="none" stroke="rgb(59 130 246)" strokeWidth={2/zoom} strokeDasharray={`${6/zoom} ${4/zoom}`} pointerEvents="none" />
                                 } else if ((el.type === 'image' || el.type === 'shape' || el.type === 'text' || el.type === 'video')) {
                                     const handleSize = 8 / zoom;
                                     const handles = [
-                                        { name: 'tl', x: el.x, y: el.y, cursor: 'nwse-resize' }, { name: 'tm', x: el.x + el.width / 2, y: el.y, cursor: 'ns-resize' }, { name: 'tr', x: el.x + el.width, y: el.y, cursor: 'nesw-resize' },
-                                        { name: 'ml', x: el.x, y: el.y + el.height / 2, cursor: 'ew-resize' }, { name: 'mr', x: el.x + el.width, y: el.y + el.height / 2, cursor: 'ew-resize' },
-                                        { name: 'bl', x: el.x, y: el.y + el.height, cursor: 'nesw-resize' }, { name: 'bm', x: el.x + el.width / 2, y: el.y + el.height, cursor: 'ns-resize' }, { name: 'br', x: el.x + el.width, y: el.y + el.height, cursor: 'nwse-resize' },
+                                        { name: 'tl', x: renderX, y: renderY, cursor: 'nwse-resize' }, { name: 'tm', x: renderX + el.width / 2, y: renderY, cursor: 'ns-resize' }, { name: 'tr', x: renderX + el.width, y: renderY, cursor: 'nesw-resize' },
+                                        { name: 'ml', x: renderX, y: renderY + el.height / 2, cursor: 'ew-resize' }, { name: 'mr', x: renderX + el.width, y: renderY + el.height / 2, cursor: 'ew-resize' },
+                                        { name: 'bl', x: renderX, y: renderY + el.height, cursor: 'nesw-resize' }, { name: 'bm', x: renderX + el.width / 2, y: renderY + el.height, cursor: 'ns-resize' }, { name: 'br', x: renderX + el.width, y: renderY + el.height, cursor: 'nwse-resize' },
                                     ];
                                      selectionComponent = <g>
-                                        <rect x={el.x} y={el.y} width={el.width} height={el.height} fill="none" stroke="rgb(59 130 246)" strokeWidth={2 / zoom} pointerEvents="none" />
+                                        <rect x={renderX} y={renderY} width={el.width} height={el.height} fill="none" stroke="rgb(59 130 246)" strokeWidth={2 / zoom} pointerEvents="none" />
                                         {handles.map(h => <rect key={h.name} data-handle={h.name} x={h.x - handleSize / 2} y={h.y - handleSize / 2} width={handleSize} height={handleSize} fill="white" stroke="#3b82f6" strokeWidth={1 / zoom} style={{ cursor: h.cursor }} />)}
                                     </g>;
                                 }
                             }
                            
                             if (el.type === 'path') {
-                                const pathData = el.points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x} ${p.y}`).join(' ');
+                                const pathData = el.points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x + previewDx} ${p.y + previewDy}`).join(' ');
                                 return <g key={el.id} data-id={el.id} className="cursor-pointer"><path d={pathData} stroke={el.strokeColor} strokeWidth={el.strokeWidth / zoom} fill="none" strokeLinecap="round" strokeLinejoin="round" pointerEvents="stroke" strokeOpacity={el.strokeOpacity} />{selectionComponent}</g>;
                             }
                             if (el.type === 'arrow') {
                                 const [start, end] = el.points;
-                                const angle = Math.atan2(end.y - start.y, end.x - start.x);
+                                const movedStart = { x: start.x + previewDx, y: start.y + previewDy };
+                                const movedEnd = { x: end.x + previewDx, y: end.y + previewDy };
+                                const angle = Math.atan2(movedEnd.y - movedStart.y, movedEnd.x - movedStart.x);
                                 const headLength = el.strokeWidth * 4;
 
                                 const arrowHeadHeight = headLength * Math.cos(Math.PI / 6);
                                 const lineEnd = {
-                                    x: end.x - arrowHeadHeight * Math.cos(angle),
-                                    y: end.y - arrowHeadHeight * Math.sin(angle),
+                                    x: movedEnd.x - arrowHeadHeight * Math.cos(angle),
+                                    y: movedEnd.y - arrowHeadHeight * Math.sin(angle),
                                 };
 
-                                const headPoint1 = { x: end.x - headLength * Math.cos(angle - Math.PI / 6), y: end.y - headLength * Math.sin(angle - Math.PI / 6) };
-                                const headPoint2 = { x: end.x - headLength * Math.cos(angle + Math.PI / 6), y: end.y - headLength * Math.sin(angle + Math.PI / 6) };
+                                const headPoint1 = { x: movedEnd.x - headLength * Math.cos(angle - Math.PI / 6), y: movedEnd.y - headLength * Math.sin(angle - Math.PI / 6) };
+                                const headPoint2 = { x: movedEnd.x - headLength * Math.cos(angle + Math.PI / 6), y: movedEnd.y - headLength * Math.sin(angle + Math.PI / 6) };
                                 return (
                                     <g key={el.id} data-id={el.id} className="cursor-pointer">
-                                        <line x1={start.x} y1={start.y} x2={lineEnd.x} y2={lineEnd.y} stroke={el.strokeColor} strokeWidth={el.strokeWidth / zoom} strokeLinecap="round" />
-                                        <polygon points={`${end.x},${end.y} ${headPoint1.x},${headPoint1.y} ${headPoint2.x},${headPoint2.y}`} fill={el.strokeColor} />
+                                        <line x1={movedStart.x} y1={movedStart.y} x2={lineEnd.x} y2={lineEnd.y} stroke={el.strokeColor} strokeWidth={el.strokeWidth / zoom} strokeLinecap="round" />
+                                        <polygon points={`${movedEnd.x},${movedEnd.y} ${headPoint1.x},${headPoint1.y} ${headPoint2.x},${headPoint2.y}`} fill={el.strokeColor} />
                                         {selectionComponent}
                                     </g>
                                 );
                             }
                             if (el.type === 'line') {
                                 const [start, end] = el.points;
+                                const movedStart = { x: start.x + previewDx, y: start.y + previewDy };
+                                const movedEnd = { x: end.x + previewDx, y: end.y + previewDy };
                                 return (
                                     <g key={el.id} data-id={el.id} className="cursor-pointer">
-                                        <line x1={start.x} y1={start.y} x2={end.x} y2={end.y} stroke={el.strokeColor} strokeWidth={el.strokeWidth / zoom} strokeLinecap="round" />
+                                        <line x1={movedStart.x} y1={movedStart.y} x2={movedEnd.x} y2={movedEnd.y} stroke={el.strokeColor} strokeWidth={el.strokeWidth / zoom} strokeLinecap="round" />
                                         {selectionComponent}
                                     </g>
                                 );
@@ -3079,7 +2687,7 @@ const App: React.FC = () => {
                             if (el.type === 'text') {
                                 const isEditing = editingElement?.id === el.id;
                                 return (
-                                    <g key={el.id} data-id={el.id} transform={`translate(${el.x}, ${el.y})`} className="cursor-pointer">
+                                    <g key={el.id} data-id={el.id} transform={`translate(${renderX}, ${renderY})`} className="cursor-pointer">
                                         {!isEditing && (
                                             <foreignObject width={el.width} height={el.height} style={{ overflow: 'visible' }}>
                                                 <div style={{ fontSize: el.fontSize, color: el.fontColor, width: '100%', height: '100%', wordBreak: 'break-word' }}>
@@ -3087,7 +2695,7 @@ const App: React.FC = () => {
                                                 </div>
                                             </foreignObject>
                                         )}
-                                        {selectionComponent && React.cloneElement(selectionComponent, { transform: `translate(${-el.x}, ${-el.y})` })}
+                                        {selectionComponent && React.cloneElement(selectionComponent, { transform: `translate(${-renderX}, ${-renderY})` })}
                                     </g>
                                 )
                             }
@@ -3097,14 +2705,14 @@ const App: React.FC = () => {
                                 else if (el.shapeType === 'circle') shapeJsx = <ellipse cx={el.width/2} cy={el.height/2} rx={el.width/2} ry={el.height/2} />
                                 else if (el.shapeType === 'triangle') shapeJsx = <polygon points={`${el.width/2},0 0,${el.height} ${el.width},${el.height}`} />
                                 return (
-                                     <g key={el.id} data-id={el.id} transform={`translate(${el.x}, ${el.y})`} className="cursor-pointer">
+                                     <g key={el.id} data-id={el.id} transform={`translate(${renderX}, ${renderY})`} className="cursor-pointer">
                                         {shapeJsx && React.cloneElement(shapeJsx, { 
                                             fill: el.fillColor, 
                                             stroke: el.strokeColor, 
                                             strokeWidth: el.strokeWidth / zoom,
                                             strokeDasharray: el.strokeDashArray ? el.strokeDashArray.join(' ') : 'none'
                                         })}
-                                        {selectionComponent && React.cloneElement(selectionComponent, { transform: `translate(${-el.x}, ${-el.y})` })}
+                                        {selectionComponent && React.cloneElement(selectionComponent, { transform: `translate(${-renderX}, ${-renderY})` })}
                                     </g>
                                 );
                             }
@@ -3117,7 +2725,7 @@ const App: React.FC = () => {
                                         data-id={el.id}
                                     >
                                         <image 
-                                            transform={`translate(${el.x}, ${el.y})`} 
+                                            transform={`translate(${renderX}, ${renderY})`} 
                                             href={el.href} 
                                             width={el.width} 
                                             height={el.height} 
@@ -3131,7 +2739,7 @@ const App: React.FC = () => {
                              if (el.type === 'video') {
                                 return (
                                     <g key={el.id} data-id={el.id}>
-                                        <foreignObject x={el.x} y={el.y} width={el.width} height={el.height}>
+                                        <foreignObject x={renderX} y={renderY} width={el.width} height={el.height}>
                                             <video 
                                                 src={el.href} 
                                                 controls 
@@ -3143,8 +2751,144 @@ const App: React.FC = () => {
                                     </g>
                                 );
                             }
+                            if (el.type === 'generationNode') {
+                                const runtime = generationNodeRuntime[el.id];
+                                const progress = runtime?.progress ?? el.progress;
+                                const status = runtime?.status ?? el.status;
+                                const message = runtime?.message ?? el.message ?? '正在生成...';
+                                const promptPreview = el.prompt.trim().slice(0, 120);
+                                return (
+                                    <g key={el.id} data-id={el.id}>
+                                        <foreignObject
+                                            x={generationNodeRenderX}
+                                            y={generationNodeRenderY}
+                                            width={generationNodeRenderWidth ?? el.width}
+                                            height={generationNodeRenderHeight ?? el.height}
+                                        >
+                                            <div
+                                                style={{
+                                                    width: '100%',
+                                                    height: '100%',
+                                                    borderRadius: '24px',
+                                                    border: status === 'failed' ? '1px solid rgba(239,68,68,0.35)' : '1px solid rgba(148,163,184,0.25)',
+                                                    background: status === 'failed'
+                                                        ? 'linear-gradient(180deg, rgba(255,245,245,0.98) 0%, rgba(255,236,236,0.98) 100%)'
+                                                        : 'linear-gradient(180deg, rgba(255,255,255,0.98) 0%, rgba(248,250,252,0.98) 100%)',
+                                                    boxShadow: '0 20px 40px rgba(15, 23, 42, 0.12)',
+                                                    padding: '18px 18px 16px',
+                                                    boxSizing: 'border-box',
+                                                    display: 'flex',
+                                                    flexDirection: 'column',
+                                                    gap: '10px',
+                                                    color: '#0f172a',
+                                                    overflow: 'hidden',
+                                                }}
+                                            >
+                                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' }}>
+                                                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
+                                                        <div style={{
+                                                            width: '34px',
+                                                            height: '34px',
+                                                            borderRadius: '12px',
+                                                            background: status === 'failed' ? 'rgba(239,68,68,0.12)' : 'rgba(37,99,235,0.1)',
+                                                            display: 'flex',
+                                                            alignItems: 'center',
+                                                            justifyContent: 'center',
+                                                            color: status === 'failed' ? '#dc2626' : '#2563eb',
+                                                            flexShrink: 0,
+                                                        }}>
+                                                            {status === 'failed' ? (
+                                                                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                                                                    <path d="M12 8v5" />
+                                                                    <path d="M12 16h.01" />
+                                                                    <path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z" />
+                                                                </svg>
+                                                            ) : (
+                                                                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                                                                    <path d="M12 3v6" />
+                                                                    <path d="m15.5 6.5-3.5 3.5-3.5-3.5" />
+                                                                    <rect x="4" y="13" width="16" height="7" rx="2" />
+                                                                </svg>
+                                                            )}
+                                                        </div>
+                                                        <div style={{ minWidth: 0 }}>
+                                                            <div style={{ fontSize: '14px', fontWeight: 700, lineHeight: 1.2 }}>
+                                                                {status === 'failed' ? '生成失败' : '生成节点'}
+                                                            </div>
+                                                            <div style={{ marginTop: '4px', fontSize: '11px', color: status === 'failed' ? '#b91c1c' : '#64748b' }}>
+                                                                {message}
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <div style={{
+                                                        padding: '6px 10px',
+                                                        borderRadius: '999px',
+                                                        background: status === 'failed' ? 'rgba(239,68,68,0.1)' : 'rgba(15,23,42,0.06)',
+                                                        fontSize: '12px',
+                                                        fontWeight: 700,
+                                                        color: status === 'failed' ? '#b91c1c' : '#0f172a',
+                                                        flexShrink: 0,
+                                                    }}>
+                                                        {status === 'failed' ? '失败' : `${Math.round(progress)}%`}
+                                                    </div>
+                                                </div>
+
+                                                <div style={{
+                                                    flex: 1,
+                                                    borderRadius: '18px',
+                                                    background: 'rgba(248,250,252,0.92)',
+                                                    border: '1px solid rgba(226,232,240,0.9)',
+                                                    padding: '12px 14px',
+                                                    fontSize: '12px',
+                                                    lineHeight: 1.5,
+                                                    color: '#334155',
+                                                    overflow: 'hidden',
+                                                }}>
+                                                    {promptPreview || '正在等待提示词...'}
+                                                </div>
+
+                                                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                                                    <div style={{
+                                                        height: '8px',
+                                                        borderRadius: '999px',
+                                                        background: status === 'failed' ? 'rgba(254,202,202,0.8)' : 'rgba(226,232,240,0.95)',
+                                                        overflow: 'hidden',
+                                                    }}>
+                                                        <div style={{
+                                                            width: `${status === 'failed' ? Math.max(progress, 12) : progress}%`,
+                                                            height: '100%',
+                                                            borderRadius: '999px',
+                                                            background: status === 'failed'
+                                                                ? 'linear-gradient(90deg, #f87171 0%, #ef4444 100%)'
+                                                                : 'linear-gradient(90deg, #60a5fa 0%, #2563eb 100%)',
+                                                            transition: 'width 180ms ease',
+                                                        }} />
+                                                    </div>
+                                                    <div style={{ fontSize: '11px', color: '#64748b' }}>
+                                                        {status === 'failed' ? '保留节点方便你查看失败状态或删除重试。' : '图片生成完成后会在这里原地替换为最终结果。'}
+                                                    </div>
+                                                </div>
+                                            </div>
+                                        </foreignObject>
+                                        {selectionComponent}
+                                    </g>
+                                );
+                            }
                              if (el.type === 'group') {
-                                return <g key={el.id} data-id={el.id}>{selectionComponent}</g>
+                                const bounds = getElementBounds(el, elements);
+                                return (
+                                    <g key={el.id} data-id={el.id} className="cursor-move">
+                                        <rect
+                                            x={bounds.x}
+                                            y={bounds.y}
+                                            width={bounds.width}
+                                            height={bounds.height}
+                                            fill="transparent"
+                                            pointerEvents="all"
+                                        />
+                                        {selectionComponent}
+                                    </g>
+                                )
                              }
                             return null;
                         })}
@@ -3153,114 +2897,130 @@ const App: React.FC = () => {
                             <path d={lassoPath.map((p, i) => i === 0 ? `M ${p.x} ${p.y}` : `L ${p.x} ${p.y}`).join(' ')} stroke="rgb(59 130 246)" strokeWidth={1 / zoom} strokeDasharray={`${4/zoom} ${4/zoom}`} fill="rgba(59, 130, 246, 0.1)" />
                         )}
                         
-                        {alignmentGuides.map((guide, i) => (
-                             <line key={i} x1={guide.type === 'v' ? guide.position : guide.start} y1={guide.type === 'h' ? guide.position : guide.start} x2={guide.type === 'v' ? guide.position : guide.end} y2={guide.type === 'h' ? guide.position : guide.end} stroke="red" strokeWidth={1/zoom} strokeDasharray={`${4/zoom} ${2/zoom}`} />
-                        ))}
-
                         {selectedElementIds.length > 0 && !croppingState && !editingElement && (() => {
                             if (selectedElementIds.length > 1) {
-                                const bounds = getSelectionBounds(selectedElementIds);
-                                const toolbarScreenWidth = 280;
-                                const toolbarScreenHeight = 56;
-                                
-                                const toolbarCanvasWidth = toolbarScreenWidth / zoom;
-                                const toolbarCanvasHeight = toolbarScreenHeight / zoom;
-                                
-                                const x = bounds.x + bounds.width / 2 - (toolbarCanvasWidth / 2);
-                                const y = bounds.y - toolbarCanvasHeight - (10 / zoom);
-
-                                const toolbar = <div
-                                    style={{ transform: `scale(${1 / zoom})`, transformOrigin: 'top left', width: `${toolbarScreenWidth}px`, height: `${toolbarScreenHeight}px` }}
-                                    onMouseDown={(e) => e.stopPropagation()}
-                                >
-                                    <div className="p-1.5 bg-white rounded-lg shadow-lg flex items-center justify-start space-x-2 border border-gray-200 text-gray-800 overflow-x-auto">
-                                        <button title={t('contextMenu.alignment.alignLeft')} onClick={() => handleAlignSelection('left')} className="p-2 rounded hover:bg-gray-100"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><line x1="4" y1="21" x2="4" y2="3"></line><rect x="8" y="6" width="8" height="4" rx="1"></rect><rect x="8" y="14" width="12" height="4" rx="1"></rect></svg></button>
-                                        <button title={t('contextMenu.alignment.alignCenter')} onClick={() => handleAlignSelection('center')} className="p-2 rounded hover:bg-gray-100"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><line x1="12" y1="21" x2="12" y2="3" strokeDasharray="2 2"></line><rect x="7" y="6" width="10" height="4" rx="1"></rect><rect x="4" y="14" width="16" height="4" rx="1"></rect></svg></button>
-                                        <button title={t('contextMenu.alignment.alignRight')} onClick={() => handleAlignSelection('right')} className="p-2 rounded hover:bg-gray-100"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><line x1="20" y1="21" x2="20" y2="3"></line><rect x="12" y="6" width="8" height="4" rx="1"></rect><rect x="8" y="14" width="12" height="4" rx="1"></rect></svg></button>
-                                        <div className="h-6 w-px bg-gray-200"></div>
-                                        <button title={t('contextMenu.alignment.alignTop')} onClick={() => handleAlignSelection('top')} className="p-2 rounded hover:bg-gray-100"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><line x1="3" y1="4" x2="21" y2="4"></line><rect x="6" y="8" width="4" height="8" rx="1"></rect><rect x="14" y="8" width="4" height="12" rx="1"></rect></svg></button>
-                                        <button title={t('contextMenu.alignment.alignMiddle')} onClick={() => handleAlignSelection('middle')} className="p-2 rounded hover:bg-gray-100"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><line x1="3" y1="12" x2="21" y2="12" strokeDasharray="2 2"></line><rect x="6" y="7" width="4" height="10" rx="1"></rect><rect x="14" y="4" width="4" height="16" rx="1"></rect></svg></button>
-                                        <button title={t('contextMenu.alignment.alignBottom')} onClick={() => handleAlignSelection('bottom')} className="p-2 rounded hover:bg-gray-100"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><line x1="3" y1="20" x2="21" y2="20"></line><rect x="6" y="12" width="4" height="8" rx="1"></rect><rect x="14" y="8" width="4" height="12" rx="1"></rect></svg></button>
-                                    </div>
-                                </div>;
-                                return (
-                                    <foreignObject x={x} y={y} width={toolbarCanvasWidth} height={toolbarCanvasHeight} style={{ overflow: 'visible' }}>
-                                        {toolbar}
-                                    </foreignObject>
-                                );
+                                return null;
                             } else if (singleSelectedElement) {
                                 const element = singleSelectedElement;
                                 const bounds = getElementBounds(element, elements);
+                                const isImageToolbar = element.type === 'image';
                                 let toolbarScreenWidth = 160;
-                                if (element.type === 'shape') {
-                                    toolbarScreenWidth = 300;
-                                }
+                                if (element.type === 'shape') toolbarScreenWidth = 300;
                                 if (element.type === 'text') toolbarScreenWidth = 220;
                                 if (element.type === 'arrow' || element.type === 'line') toolbarScreenWidth = 220;
-                                if (element.type === 'image') toolbarScreenWidth = 500;
+                                if (element.type === 'image') toolbarScreenWidth = 300;
                                 if (element.type === 'video') toolbarScreenWidth = 160;
                                 if (element.type === 'group') toolbarScreenWidth = 80;
 
-                                const toolbarScreenHeight = 56;
+                                const toolbarScreenHeight = isImageToolbar ? 60 : 56;
                                 
                                 const toolbarCanvasWidth = toolbarScreenWidth / zoom;
                                 const toolbarCanvasHeight = toolbarScreenHeight / zoom;
+                                const viewportPadding = 12 / zoom;
+                                const viewportLeft = -panOffset.x / zoom + viewportPadding;
+                                const viewportRight = window.innerWidth / zoom - panOffset.x / zoom - toolbarCanvasWidth - viewportPadding;
+                                const viewportTop = -panOffset.y / zoom + viewportPadding;
+                                const viewportBottom = window.innerHeight / zoom - panOffset.y / zoom - toolbarCanvasHeight - viewportPadding;
                                 
-                                const x = bounds.x + bounds.width / 2 - (toolbarCanvasWidth / 2);
-                                const y = bounds.y - toolbarCanvasHeight - (10 / zoom);
+                                const idealX = bounds.x + bounds.width / 2 - (toolbarCanvasWidth / 2);
+                                const x = clamp(idealX, viewportLeft, Math.max(viewportLeft, viewportRight));
+                                const aboveY = bounds.y - toolbarCanvasHeight - (10 / zoom);
+                                const belowY = bounds.y + bounds.height + (10 / zoom);
+                                const y = aboveY < viewportTop ? Math.min(belowY, Math.max(viewportTop, viewportBottom)) : aboveY;
                                 
                                 const toolbar = <div
                                     style={{ transform: `scale(${1 / zoom})`, transformOrigin: 'top left', width: `${toolbarScreenWidth}px`, height: `${toolbarScreenHeight}px` }}
                                     onMouseDown={(e) => e.stopPropagation()}
                                 >
-                                    <div className="p-1.5 bg-white rounded-lg shadow-lg flex items-center justify-start space-x-2 border border-gray-200 text-gray-800 overflow-x-auto">
-                                        <button title={t('contextMenu.copy')} onClick={() => handleCopyElement(element)} className="p-2 rounded hover:bg-gray-100 flex items-center justify-center"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg></button>
-                                        {element.type === 'image' && <button title={t('contextMenu.download')} onClick={() => handleDownloadImage(element)} className="p-2 rounded hover:bg-gray-100 flex items-center justify-center"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg></button>}
-                                        {element.type === 'image' && <button title="Add to asset library" onClick={async () => {
-                                                const { href, mimeType, width, height } = { href: (element as ImageElement).href, mimeType: (element as ImageElement).mimeType, width: (element as ImageElement).width, height: (element as ImageElement).height };
-                                                setAddAssetModal({ open: true, dataUrl: href, mimeType, width, height });
-                                            }} className="p-2 rounded hover:bg-gray-100 flex items-center justify-center">
-                                                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="12" cy="12" r="10"/><path d="M8 12h8"/><path d="M12 8v8"/></svg>
-                                            </button>}
-                                        {element.type === 'image' && <button title="Split into layers with BANANA" onClick={() => handleSplitImageWithBanana(element)} className="p-2 rounded hover:bg-gray-100 flex items-center justify-center disabled:opacity-50" disabled={isLoading}>
-                                                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="3" width="8" height="8" rx="1"></rect><rect x="13" y="3" width="8" height="8" rx="1"></rect><rect x="3" y="13" width="8" height="8" rx="1"></rect><path d="M13 17h8"></path><path d="M17 13v8"></path></svg>
-                                            </button>}
-                                        {element.type === 'image' && <button title="BANANA Agent: upscale x2" onClick={() => handleUpscaleImageWithBanana(element)} className="p-2 rounded hover:bg-gray-100 flex items-center justify-center disabled:opacity-50" disabled={isLoading}>
-                                                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="11" cy="11" r="7"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line><line x1="11" y1="8" x2="11" y2="14"></line><line x1="8" y1="11" x2="14" y2="11"></line></svg>
-                                            </button>}
-                                        {element.type === 'image' && <button title="BANANA Agent: remove background" onClick={() => handleRemoveBackgroundWithBanana(element)} className="p-2 rounded hover:bg-gray-100 flex items-center justify-center disabled:opacity-50" disabled={isLoading}>
-                                                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M3 3l18 18"></path><path d="M20 12a8 8 0 0 1-11.31 7.31"></path><path d="M4 12a8 8 0 0 1 11.31-7.31"></path></svg>
-                                            </button>}
-                                        {element.type === 'video' && <a title={t('contextMenu.download')} href={element.href} download={`video-${element.id}.mp4`} className="p-2 rounded hover:bg-gray-100 flex items-center justify-center"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg></a>}
-                                        {element.type === 'image' && <button title={t('contextMenu.crop')} onClick={() => handleStartCrop(element)} className="p-2 rounded hover:bg-gray-100 flex items-center justify-center"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M6.13 1L6 16a2 2 0 0 0 2 2h15"></path><path d="M1 6.13L16 6a2 2 0 0 1 2 2v15"></path></svg></button>}
-                                        
-                                        {element.type === 'shape' && (
-                                            <>
-                                                <input type="color" title={t('contextMenu.fillColor')} value={element.fillColor} onChange={e => handlePropertyChange(element.id, { fillColor: e.target.value })} className="w-7 h-7 p-0 border-none rounded cursor-pointer" />
-                                                <div className="h-6 w-px bg-gray-200"></div>
-                                                <input type="color" title={t('contextMenu.strokeColor')} value={element.strokeColor} onChange={e => handlePropertyChange(element.id, { strokeColor: e.target.value })} className="w-7 h-7 p-0 border-none rounded cursor-pointer" />
-                                                <div className="h-6 w-px bg-gray-200"></div>
-                                                <div title={t('contextMenu.strokeStyle')} className="flex items-center space-x-1 p-1 bg-gray-100 rounded-md">
-                                                    <button title={t('contextMenu.solid')} onClick={() => handlePropertyChange(element.id, { strokeDashArray: undefined })} className={`p-1 rounded ${!element.strokeDashArray ? 'bg-blue-200' : 'hover:bg-gray-200'}`}>
-                                                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><line x1="5" y1="12" x2="19" y2="12"></line></svg>
-                                                    </button>
-                                                    <button title={t('contextMenu.dashed')} onClick={() => handlePropertyChange(element.id, { strokeDashArray: [10, 10] })} className={`p-1 rounded ${element.strokeDashArray?.toString() === '10,10' ? 'bg-blue-200' : 'hover:bg-gray-200'}`}>
-                                                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><line x1="5" y1="12" x2="9" y2="12"></line><line x1="15" y1="12" x2="19" y2="12"></line></svg>
-                                                    </button>
-                                                    <button title={t('contextMenu.dotted')} onClick={() => handlePropertyChange(element.id, { strokeDashArray: [2, 6] })} className={`p-1 rounded ${element.strokeDashArray?.toString() === '2,6' ? 'bg-blue-200' : 'hover:bg-gray-200'}`}>
-                                                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><line x1="5" y1="12" x2="5.01" y2="12"></line><line x1="12" y1="12" x2="12.01" y2="12"></line><line x1="19" y1="12" x2="19.01" y2="12"></line></svg>
-                                                    </button>
+                                    {isImageToolbar ? (
+                                        <div className="flex h-full items-center gap-1.5 rounded-[22px] border border-white/80 bg-white/95 px-1.5 py-1.5 text-gray-800 shadow-[0_20px_50px_rgba(15,23,42,0.16)] backdrop-blur-xl">
+                                            <div className="flex h-10 w-[66px] flex-col justify-center rounded-[18px] border border-neutral-200/80 bg-neutral-50 px-2">
+                                                <div className="flex items-baseline justify-between leading-none">
+                                                    <span className="text-[9px] font-semibold uppercase tracking-[0.14em] text-neutral-400">
+                                                        W
+                                                    </span>
+                                                    <span className="font-mono text-[11px] font-semibold text-neutral-700">
+                                                        {Math.round((element as ImageElement).width)}
+                                                    </span>
                                                 </div>
-                                            </>
-                                        )}
-                                         
-                                        {element.type === 'text' && <input type="color" title={t('contextMenu.fontColor')} value={element.fontColor} onChange={e => handlePropertyChange(element.id, { fontColor: e.target.value })} className="w-7 h-7 p-0 border-none rounded cursor-pointer" />}
-                                        {element.type === 'text' && <input type="number" title={t('contextMenu.fontSize')} value={element.fontSize} onChange={e => handlePropertyChange(element.id, { fontSize: parseInt(e.target.value, 10) || 16 })} className="w-16 p-1 border rounded bg-gray-100 text-gray-800" />}
-                                        {(element.type === 'arrow' || element.type === 'line') && <input type="color" title={t('contextMenu.strokeColor')} value={element.strokeColor} onChange={e => handlePropertyChange(element.id, { strokeColor: e.target.value })} className="w-7 h-7 p-0 border-none rounded cursor-pointer" />}
-                                        {(element.type === 'arrow' || element.type === 'line') && <input type="range" title={t('contextMenu.strokeWidth')} min="1" max="50" value={element.strokeWidth} onChange={e => handlePropertyChange(element.id, { strokeWidth: parseInt(e.target.value, 10) })} className="w-20" />}
-                                        <div className="h-6 w-px bg-gray-200"></div>
-                                        <button title={t('contextMenu.delete')} onClick={() => handleDeleteElement(element.id)} className="p-2 rounded hover:bg-red-100 hover:text-red-600 flex items-center justify-center"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg></button>
-                                    </div>
+                                                <div className="my-0.5 h-px bg-neutral-200/80" />
+                                                <div className="flex items-baseline justify-between leading-none">
+                                                    <span className="text-[9px] font-semibold uppercase tracking-[0.14em] text-neutral-400">
+                                                        H
+                                                    </span>
+                                                    <span className="font-mono text-[11px] font-semibold text-neutral-700">
+                                                        {Math.round((element as ImageElement).height)}
+                                                    </span>
+                                                </div>
+                                            </div>
+                                            <div className="h-10 w-px bg-neutral-200/80" />
+                                            <div className="flex items-center gap-1">
+                                                <button title={t('contextMenu.copy')} aria-label={t('contextMenu.copy')} onClick={() => handleCopyElement(element)} className="inline-flex h-10 w-10 items-center justify-center rounded-2xl border border-neutral-200/80 bg-white text-neutral-700 transition-all duration-150 hover:border-neutral-300 hover:bg-neutral-100 hover:text-neutral-950">
+                                                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+                                                </button>
+                                                <button title={t('contextMenu.download')} aria-label={t('contextMenu.download')} onClick={() => handleDownloadImage(element)} className="inline-flex h-10 w-10 items-center justify-center rounded-2xl border border-neutral-200/80 bg-white text-neutral-700 transition-all duration-150 hover:border-neutral-300 hover:bg-neutral-100 hover:text-neutral-950">
+                                                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
+                                                </button>
+                                                <button
+                                                    title="添加到素材库"
+                                                    aria-label="添加到素材库"
+                                                    onClick={async () => {
+                                                        const { href, mimeType, width, height } = { href: (element as ImageElement).href, mimeType: (element as ImageElement).mimeType, width: (element as ImageElement).width, height: (element as ImageElement).height };
+                                                        setAddAssetModal({ open: true, dataUrl: href, mimeType, width, height });
+                                                    }}
+                                                    className="inline-flex h-10 w-10 items-center justify-center rounded-2xl border border-neutral-200/80 bg-white text-neutral-700 transition-all duration-150 hover:border-neutral-300 hover:bg-neutral-100 hover:text-neutral-950"
+                                                >
+                                                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="12" cy="12" r="10"/><path d="M8 12h8"/><path d="M12 8v8"/></svg>
+                                                </button>
+                                                <button title={t('contextMenu.crop')} aria-label={t('contextMenu.crop')} onClick={() => handleStartCrop(element)} className="inline-flex h-10 w-10 items-center justify-center rounded-2xl border border-blue-200 bg-blue-50 text-blue-700 transition-all duration-150 hover:border-blue-300 hover:bg-blue-100 hover:text-blue-800">
+                                                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M6.13 1L6 16a2 2 0 0 0 2 2h15"></path><path d="M1 6.13L16 6a2 2 0 0 1 2 2v15"></path></svg>
+                                                </button>
+                                                <button title={t('contextMenu.delete')} aria-label={t('contextMenu.delete')} onClick={() => handleDeleteElement(element.id)} className="inline-flex h-10 w-10 items-center justify-center rounded-2xl border border-rose-200 bg-rose-50 text-rose-600 transition-all duration-150 hover:border-rose-300 hover:bg-rose-100 hover:text-rose-700">
+                                                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
+                                                </button>
+                                            </div>
+                                        </div>
+                                    ) : (
+                                        <div className="p-1.5 bg-white rounded-lg shadow-lg flex items-center justify-start space-x-2 border border-gray-200 text-gray-800 overflow-x-auto">
+                                            <button title={t('contextMenu.copy')} onClick={() => handleCopyElement(element)} className="p-2 rounded hover:bg-gray-100 flex items-center justify-center"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg></button>
+                                            {element.type === 'image' && <button title={t('contextMenu.download')} onClick={() => handleDownloadImage(element)} className="p-2 rounded hover:bg-gray-100 flex items-center justify-center"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg></button>}
+                                            {element.type === 'image' && <button title="Add to asset library" onClick={async () => {
+                                                    const { href, mimeType, width, height } = { href: (element as ImageElement).href, mimeType: (element as ImageElement).mimeType, width: (element as ImageElement).width, height: (element as ImageElement).height };
+                                                    setAddAssetModal({ open: true, dataUrl: href, mimeType, width, height });
+                                                }} className="p-2 rounded hover:bg-gray-100 flex items-center justify-center">
+                                                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="12" cy="12" r="10"/><path d="M8 12h8"/><path d="M12 8v8"/></svg>
+                                                </button>}
+                                            {element.type === 'video' && <a title={t('contextMenu.download')} href={element.href} download={`video-${element.id}.mp4`} className="p-2 rounded hover:bg-gray-100 flex items-center justify-center"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg></a>}
+                                            {element.type === 'image' && <button title={t('contextMenu.crop')} onClick={() => handleStartCrop(element)} className="p-2 rounded hover:bg-gray-100 flex items-center justify-center"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M6.13 1L6 16a2 2 0 0 0 2 2h15"></path><path d="M1 6.13L16 6a2 2 0 0 1 2 2v15"></path></svg></button>}
+                                            
+                                            {element.type === 'shape' && (
+                                                <>
+                                                    <input type="color" title={t('contextMenu.fillColor')} value={element.fillColor} onChange={e => handlePropertyChange(element.id, { fillColor: e.target.value })} className="w-7 h-7 p-0 border-none rounded cursor-pointer" />
+                                                    <div className="h-6 w-px bg-gray-200"></div>
+                                                    <input type="color" title={t('contextMenu.strokeColor')} value={element.strokeColor} onChange={e => handlePropertyChange(element.id, { strokeColor: e.target.value })} className="w-7 h-7 p-0 border-none rounded cursor-pointer" />
+                                                    <div className="h-6 w-px bg-gray-200"></div>
+                                                    <div title={t('contextMenu.strokeStyle')} className="flex items-center space-x-1 p-1 bg-gray-100 rounded-md">
+                                                        <button title={t('contextMenu.solid')} onClick={() => handlePropertyChange(element.id, { strokeDashArray: undefined })} className={`p-1 rounded ${!element.strokeDashArray ? 'bg-blue-200' : 'hover:bg-gray-200'}`}>
+                                                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+                                                        </button>
+                                                        <button title={t('contextMenu.dashed')} onClick={() => handlePropertyChange(element.id, { strokeDashArray: [10, 10] })} className={`p-1 rounded ${element.strokeDashArray?.toString() === '10,10' ? 'bg-blue-200' : 'hover:bg-gray-200'}`}>
+                                                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><line x1="5" y1="12" x2="9" y2="12"></line><line x1="15" y1="12" x2="19" y2="12"></line></svg>
+                                                        </button>
+                                                        <button title={t('contextMenu.dotted')} onClick={() => handlePropertyChange(element.id, { strokeDashArray: [2, 6] })} className={`p-1 rounded ${element.strokeDashArray?.toString() === '2,6' ? 'bg-blue-200' : 'hover:bg-gray-200'}`}>
+                                                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><line x1="5" y1="12" x2="5.01" y2="12"></line><line x1="12" y1="12" x2="12.01" y2="12"></line><line x1="19" y1="12" x2="19.01" y2="12"></line></svg>
+                                                        </button>
+                                                    </div>
+                                                </>
+                                            )}
+                                             
+                                            {element.type === 'text' && <input type="color" title={t('contextMenu.fontColor')} value={element.fontColor} onChange={e => handlePropertyChange(element.id, { fontColor: e.target.value })} className="w-7 h-7 p-0 border-none rounded cursor-pointer" />}
+                                            {element.type === 'text' && <input type="number" title={t('contextMenu.fontSize')} value={element.fontSize} onChange={e => handlePropertyChange(element.id, { fontSize: parseInt(e.target.value, 10) || 16 })} className="w-16 p-1 border rounded bg-gray-100 text-gray-800" />}
+                                            {(element.type === 'arrow' || element.type === 'line') && <input type="color" title={t('contextMenu.strokeColor')} value={element.strokeColor} onChange={e => handlePropertyChange(element.id, { strokeColor: e.target.value })} className="w-7 h-7 p-0 border-none rounded cursor-pointer" />}
+                                            {(element.type === 'arrow' || element.type === 'line') && <input type="range" title={t('contextMenu.strokeWidth')} min="1" max="50" value={element.strokeWidth} onChange={e => handlePropertyChange(element.id, { strokeWidth: parseInt(e.target.value, 10) })} className="w-20" />}
+                                            <div className="h-6 w-px bg-gray-200"></div>
+                                            <button title={t('contextMenu.delete')} onClick={() => handleDeleteElement(element.id)} className="p-2 rounded hover:bg-red-100 hover:text-red-600 flex items-center justify-center"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg></button>
+                                        </div>
+                                    )}
                                 </div>;
                                 
                                 return (
@@ -3356,68 +3116,16 @@ const App: React.FC = () => {
                     );
                 })()}
             </div>
-            {!croppingState && (
-                <div 
-                    className="compact-prompt-dock absolute bottom-0 left-0 right-0 z-[40] transition-all duration-300 ease-out flex justify-center pointer-events-none"
-                    style={{
-                        paddingLeft: chromeMetrics.isTablet ? `${chromeMetrics.promptSideInset}px` : `${isLayerMinimized ? chromeMetrics.outerGap : chromeMetrics.sidebarWidth + chromeMetrics.outerGap + 8}px`,
-                        paddingRight: chromeMetrics.isTablet ? `${chromeMetrics.promptSideInset}px` : `${rightPanelWidth + chromeMetrics.promptSideInset}px`,
-                        paddingBottom: `${chromeMetrics.promptDockBottom}px`
-                    }}
-                >
-                    <div className="compact-prompt-dock__inner pointer-events-auto w-full transition-transform hover:-translate-y-0.5 duration-300 drop-shadow-xl" style={{ maxWidth: `${chromeMetrics.promptMaxWidth}px` }}>
-                        <PromptBar 
-                            t={t}
-                            theme={resolvedTheme}
-                            compactMode={chromeMetrics.isTablet}
-                            prompt={prompt} 
-                            setPrompt={setPrompt} 
-                            onGenerate={() => handleGenerate(undefined, 'prompt')} 
-                            isLoading={isLoading} 
-                            isSelectionActive={isSelectionActive} 
-                            selectedElementCount={selectedElementIds.length}
-                            onAddUserEffect={handleAddUserEffect}
-                            userEffects={userEffects}
-                            onDeleteUserEffect={handleDeleteUserEffect}
-                            generationMode={generationMode}
-                            setGenerationMode={setGenerationMode}
-                            videoAspectRatio={videoAspectRatio}
-                            setVideoAspectRatio={setVideoAspectRatio}
-                            selectedTextModel={modelPreference.textModel}
-                            selectedImageModel={modelPreference.imageModel}
-                            selectedVideoModel={modelPreference.videoModel}
-                            textModelOptions={dynamicModelOptions.text}
-                            imageModelOptions={dynamicModelOptions.image}
-                            videoModelOptions={dynamicModelOptions.video}
-                            onTextModelChange={(model) => setModelPreference(prev => ({ ...prev, textModel: model }))}
-                            onImageModelChange={(model) => setModelPreference(prev => ({ ...prev, imageModel: model }))}
-                            onVideoModelChange={(model) => setModelPreference(prev => ({ ...prev, videoModel: model }))}
-                            canvasElements={elements}
-                            attachments={promptAttachments}
-                            onAddAttachments={handleAddPromptAttachmentFiles}
-                            onRemoveAttachment={handleRemovePromptAttachment}
-                            onMentionedElementIds={setMentionedElementIds}
-                            onEnhancePrompt={handleEnhancePrompt}
-                            isEnhancingPrompt={isEnhancingPrompt}
-                            isAutoEnhanceEnabled={isAutoEnhanceEnabled}
-                            onAutoEnhanceToggle={() => setIsAutoEnhanceEnabled(prev => !prev)}
-                            onLockCharacterFromSelection={handleLockCharacterFromSelection}
-                            canLockCharacter={!!selectedSingleImage}
-                            characterLocks={characterLocks}
-                            activeCharacterLockId={activeCharacterLockId}
-                            onSetActiveCharacterLock={handleSetActiveCharacterLock}
-                            apiConfigs={apiConfigStore.configs}
-                            activeApiConfigId={apiConfigStore.activeConfigId}
-                            activeApiModelId={apiConfigStore.activeModelId}
-                            onApiConfigChange={apiConfigStore.setActiveConfig}
-                            onApiModelChange={apiConfigStore.setActiveModel}
-                        />
-                    </div>
-                </div>
-            )}
         </div>
     );
 };
 
-export default App;
+const App: React.FC = () => (
+    <PreferencesStoreProvider>
+        <ProviderStoreProvider>
+            <AppInner />
+        </ProviderStoreProvider>
+    </PreferencesStoreProvider>
+);
 
+export default App;

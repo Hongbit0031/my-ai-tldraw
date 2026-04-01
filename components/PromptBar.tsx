@@ -3,18 +3,16 @@ import type {
     CharacterLockProfile,
     ChatAttachment,
     Element,
-    GenerationMode,
-    PromptEnhanceMode,
-    PromptEnhanceResult,
+    ProviderProfile,
     UserEffect,
 } from '../types';
-import type { APIConfig, ModelItem } from '../src/types/api-config';
-import { ConfigSelector } from './ConfigManager/ConfigSelector';
+import { getImageModelDisplayName } from '../utils/modelLabels';
 
-interface PromptBarProps {
+export interface PromptBarProps {
     t: (key: string, ...args: any[]) => string;
     theme: 'light' | 'dark';
     compactMode?: boolean;
+    embedded?: boolean;
     prompt: string;
     setPrompt: (prompt: string) => void;
     onGenerate: () => void;
@@ -24,48 +22,37 @@ interface PromptBarProps {
     userEffects: UserEffect[];
     onAddUserEffect: (effect: UserEffect) => void;
     onDeleteUserEffect: (id: string) => void;
-    generationMode: GenerationMode;
-    setGenerationMode: (mode: GenerationMode) => void;
-    videoAspectRatio: '16:9' | '9:16';
-    setVideoAspectRatio: (ratio: '16:9' | '9:16') => void;
-    selectedTextModel?: string;
+    imageAspectRatio: '1:1' | '16:9' | '9:16' | '4:3' | '3:4';
+    imageResolution: '512' | '1K' | '2K' | '4K';
+    setImageAspectRatio: (ratio: '1:1' | '16:9' | '9:16' | '4:3' | '3:4') => void;
+    setImageResolution: (size: '512' | '1K' | '2K' | '4K') => void;
     selectedImageModel?: string;
-    selectedVideoModel?: string;
-    textModelOptions?: string[];
     imageModelOptions?: string[];
-    videoModelOptions?: string[];
-    onTextModelChange?: (model: string) => void;
     onImageModelChange?: (model: string) => void;
-    onVideoModelChange?: (model: string) => void;
     canvasElements?: Element[];
     attachments?: ChatAttachment[];
     onAddAttachments?: (files: FileList | File[]) => void;
     onRemoveAttachment?: (id: string) => void;
     onMentionedElementIds?: (ids: string[]) => void;
-    onEnhancePrompt?: (payload: { prompt: string; mode: PromptEnhanceMode; stylePreset?: string }) => Promise<PromptEnhanceResult>;
-    isEnhancingPrompt?: boolean;
-    isAutoEnhanceEnabled?: boolean;
-    onAutoEnhanceToggle?: () => void;
     onLockCharacterFromSelection?: (name?: string) => void;
     canLockCharacter?: boolean;
     characterLocks?: CharacterLockProfile[];
     activeCharacterLockId?: string | null;
     onSetActiveCharacterLock?: (id: string | null) => void;
-    // API 配置管理
-    apiConfigs?: APIConfig[];
-    activeApiConfigId?: string | null;
-    activeApiModelId?: string | null;
-    onApiConfigChange?: (id: string) => void;
-    onApiModelChange?: (modelId: string) => void;
+    // Provider Profiles (image capability)
+    imageProfiles?: ProviderProfile[];
+    activeImageProfileId?: string | null;
+    onImageProfileChange?: (id: string) => void;
 }
 
-type ExpandPanel = 'mode' | 'model' | 'more' | null;
+type ExpandPanel = 'mode' | 'profile' | 'model' | 'more' | null;
 type MentionState = { start: number; end: number; query: string } | null;
 type MentionOption = { id: string; label: string; element: Element };
 
 const TYPE_LABELS: Record<Element['type'], string> = {
     image: '图片',
     video: '视频',
+    generationNode: '生成节点',
     shape: '形状',
     text: '文字',
     path: '画笔',
@@ -78,14 +65,8 @@ function getElementLabel(element: Element): string {
     return element.name?.trim() || `${TYPE_LABELS[element.type]} ${element.id.slice(-4)}`;
 }
 
-function getModeLabel(mode: GenerationMode): string {
-    if (mode === 'video') return '视频';
-    if (mode === 'keyframe') return '首尾帧';
-    return '图片';
-}
-
-function getModelLabel(mode: GenerationMode, imageModel?: string, videoModel?: string): string {
-    return mode === 'video' ? videoModel || '选择视频模型' : imageModel || '选择图片模型';
+function getModelLabel(imageModel?: string): string {
+    return getImageModelDisplayName(imageModel);
 }
 
 function renderPreview(element: Element) {
@@ -110,13 +91,6 @@ function renderPreview(element: Element) {
     );
 }
 
-const PopoverHeader: React.FC<{ title: string; subtitle?: string }> = ({ title, subtitle }) => (
-    <div className="px-2 pb-1.5">
-        <div className="text-xs font-semibold text-[var(--text-primary)]">{title}</div>
-        {subtitle && <div className="mt-0.5 text-[10px] text-[var(--text-muted)]">{subtitle}</div>}
-    </div>
-);
-
 const MenuOptionButton: React.FC<{ label: string; active?: boolean; description?: string; onClick: () => void }> = ({ label, active = false, description, onClick }) => (
     <button
         type="button"
@@ -137,10 +111,11 @@ const MenuOptionButton: React.FC<{ label: string; active?: boolean; description?
     </button>
 );
 
-export const PromptBar: React.FC<PromptBarProps> = ({
+export const PromptBar = React.memo(function PromptBar({
     t,
     theme,
     compactMode = false,
+    embedded = false,
     prompt,
     setPrompt,
     onGenerate,
@@ -150,39 +125,29 @@ export const PromptBar: React.FC<PromptBarProps> = ({
     userEffects,
     onAddUserEffect,
     onDeleteUserEffect,
-    generationMode,
-    setGenerationMode,
-    videoAspectRatio,
-    setVideoAspectRatio,
-    selectedTextModel,
+    imageAspectRatio,
+    imageResolution,
+    setImageAspectRatio,
+    setImageResolution,
     selectedImageModel,
-    selectedVideoModel,
-    textModelOptions = [],
     imageModelOptions = [],
-    videoModelOptions = [],
-    onTextModelChange,
     onImageModelChange,
-    onVideoModelChange,
     canvasElements = [],
     attachments = [],
     onAddAttachments,
     onRemoveAttachment,
     onMentionedElementIds,
-    onEnhancePrompt,
-    isEnhancingPrompt = false,
-    isAutoEnhanceEnabled = false,
-    onAutoEnhanceToggle,
     onLockCharacterFromSelection,
-    canLockCharacter = false,
-    characterLocks = [],
-    activeCharacterLockId = null,
-    onSetActiveCharacterLock,
-    apiConfigs = [],
-    activeApiConfigId = null,
-    activeApiModelId = null,
-    onApiConfigChange,
-    onApiModelChange,
-}) => {
+	    canLockCharacter = false,
+	    characterLocks = [],
+	    activeCharacterLockId = null,
+	    onSetActiveCharacterLock,
+	    imageProfiles = [],
+	    activeImageProfileId = null,
+	    onImageProfileChange,
+	}: PromptBarProps) {
+    const aspectOptions: Array<'1:1' | '16:9' | '9:16' | '4:3' | '3:4'> = ['1:1', '16:9', '9:16', '4:3', '3:4'];
+    const sizeOptions: Array<'512' | '1K' | '2K' | '4K'> = ['512', '1K', '2K', '4K'];
     const isDark = theme === 'dark';
     const rootRef = useRef<HTMLDivElement>(null);
     const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -195,17 +160,22 @@ export const PromptBar: React.FC<PromptBarProps> = ({
     const [selectedMentionIds, setSelectedMentionIds] = useState<string[]>([]);
     const [isDragActive, setIsDragActive] = useState(false);
 
-    const triggerClass = `inline-flex ${compactMode ? 'h-7 gap-1 px-2.5 text-[11px]' : 'h-8 gap-1.5 px-3 text-xs'} items-center rounded-full border font-medium transition ${
-        isDark ? 'border-[#2A3140] bg-[#1B2029] text-[#D0D5DD] hover:bg-[#252C39]' : 'border-[#E5E7EB] bg-[#F5F7FA] text-[#344054] hover:border-[#D0D5DD] hover:bg-white'
-    }`;
-    const activeTriggerClass = isDark ? 'border-[#4B5B78] bg-[#202734] text-white shadow-sm' : 'border-[#D0D5DD] bg-white text-[#111827] shadow-sm';
-    const popoverCardClass = `absolute bottom-full left-0 z-[80] mb-2 ${compactMode ? 'min-w-[200px] rounded-[14px]' : 'min-w-[220px] rounded-[16px]'} border p-1.5 shadow-[0_20px_50px_rgba(15,23,42,0.14)] ${
-        isDark ? 'border-[#2A3140] bg-[#161A22]' : 'border-[#E5E7EB] bg-white'
-    }`;
-    const shellClass = `${compactMode ? 'rounded-[18px]' : 'rounded-[20px]'} ${isDark ? 'border-[#2A3140] bg-[#12151B] shadow-[0_20px_50px_rgba(0,0,0,0.24)]' : 'border-[#E4E7EC] bg-white shadow-[0_20px_50px_rgba(15,23,42,0.10)]'}`;
-    const textareaClass = isDark ? `${compactMode ? 'min-h-[42px] text-[13px] leading-5' : 'min-h-[48px] text-[14px] leading-6'} w-full resize-none border-none bg-transparent px-0 py-0 text-[#F8FAFC] outline-none placeholder:text-[#667085]` : `${compactMode ? 'min-h-[42px] text-[13px] leading-5' : 'min-h-[48px] text-[14px] leading-6'} w-full resize-none border-none bg-transparent px-0 py-0 text-[#111827] outline-none placeholder:text-[#C2CAD7]`;
+		    const triggerClass = `inline-flex ${compactMode ? 'h-7 gap-1 px-2.5 text-[11px]' : 'h-8 gap-1.5 px-3 text-xs'} items-center rounded-full border border-[var(--border-color)] bg-[var(--panel-soft)] font-medium text-[var(--text-secondary)] transition hover:bg-[var(--panel-muted)]`;
+		    const activeTriggerClass = 'border-[var(--border-strong)] bg-[var(--panel-strong)] text-[var(--text-primary)] shadow-sm';
+		    const popoverCardClass = `absolute bottom-full left-0 z-[80] mb-2 ${compactMode ? 'min-w-[200px] rounded-[14px]' : 'min-w-[220px] rounded-[16px]'} border border-[var(--border-color)] bg-[var(--panel-strong)] p-1.5 shadow-[var(--shadow-floating)]`;
 
-    const mentionOptions = useMemo<MentionOption[]>(() => canvasElements.filter(element => element.isVisible !== false).map(element => ({
+        const activeImageProfile = useMemo(() => {
+            if (imageProfiles.length === 0) return null;
+            return imageProfiles.find(p => p.id === activeImageProfileId) ?? imageProfiles[0] ?? null;
+        }, [activeImageProfileId, imageProfiles]);
+
+        const providerLabel = (p: ProviderProfile) => (p.name?.trim() ? p.name.trim() : p.provider);
+	    const shellClass = embedded
+	        ? `${compactMode ? 'rounded-[18px]' : 'rounded-[20px]'} border border-[var(--border-color)] bg-[var(--panel-bg)]`
+	        : `${compactMode ? 'rounded-[18px]' : 'rounded-[20px]'} border border-[var(--border-color)] bg-[var(--panel-bg)] shadow-[var(--shadow-floating)]`;
+	    const textareaClass = `${compactMode ? 'min-h-[42px] text-[13px] leading-5' : 'min-h-[48px] text-[14px] leading-6'} w-full resize-none border-none bg-transparent px-0 py-0 text-[var(--text-primary)] outline-none placeholder:text-[var(--text-subtle)]`;
+
+    const mentionOptions = useMemo<MentionOption[]>(() => canvasElements.filter(element => element.isVisible !== false && element.type !== 'generationNode').map(element => ({
         id: element.id,
         label: getElementLabel(element),
         element,
@@ -223,7 +193,7 @@ export const PromptBar: React.FC<PromptBarProps> = ({
             .filter(item => (!query || item.label.toLowerCase().includes(query)) && !selectedMentionIds.includes(item.id))
             .slice(0, 8);
     }, [mentionOptions, mentionState, selectedMentionIds]);
-    const currentModelOptions = generationMode === 'video' ? videoModelOptions : imageModelOptions;
+    const currentModelOptions = imageModelOptions;
     const placeholder = useMemo(() => {
         if (!isSelectionActive) return '今天我们要创作什么';
         if (selectedElementCount === 1) return '描述你想对当前元素做什么';
@@ -396,7 +366,7 @@ export const PromptBar: React.FC<PromptBarProps> = ({
 
                             if (event.key === 'Enter' && !event.shiftKey) {
                                 event.preventDefault();
-                                if (prompt.trim() && !isLoading) onGenerate();
+                                if (prompt.trim()) onGenerate();
                             }
                         }}
                         placeholder={placeholder}
@@ -492,88 +462,91 @@ export const PromptBar: React.FC<PromptBarProps> = ({
                 </div>
 
                 <div className={`relative flex items-center justify-between gap-3 border-t ${compactMode ? 'px-2.5 py-2' : 'px-3 py-2.5'} ${isDark ? 'border-[#2A3140]' : 'border-[#EEF1F5]'}`}>
-                    <div className="min-w-0 flex-1 overflow-visible">
-                        <div className="flex flex-wrap items-center gap-2">
-                            {/* API 配置选择器 */}
-                            {apiConfigs.length > 0 && onApiConfigChange && onApiModelChange && (
-                                <ConfigSelector
-                                    configs={apiConfigs}
-                                    activeConfigId={activeApiConfigId}
-                                    activeModelId={activeApiModelId}
-                                    onConfigChange={onApiConfigChange}
-                                    onModelChange={onApiModelChange}
-                                    isDark={isDark}
-                                />
-                            )}
+	                    <div className="min-w-0 flex-1 overflow-visible">
+	                        <div className="flex flex-wrap items-center gap-2">
+	                            {/* Provider Profile (Image) */}
+	                            {activeImageProfile && onImageProfileChange && imageProfiles.length > 1 && (
+	                                <div className="relative">
+	                                    <button
+	                                        type="button"
+	                                        onClick={() => setExpandedPanel(prev => (prev === 'profile' ? null : 'profile'))}
+	                                        className={`${triggerClass} ${expandedPanel === 'profile' ? activeTriggerClass : ''}`}
+	                                        title="切换 Provider 配置"
+	                                    >
+	                                        🔑 <span className="max-w-[150px] truncate">{providerLabel(activeImageProfile)}</span>
+	                                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="m6 9 6 6 6-6" /></svg>
+	                                    </button>
+	                                    {expandedPanel === 'profile' && (
+	                                        <div className={`${popoverCardClass} w-[290px]`}>
+	                                            <div className="max-h-[300px] space-y-1 overflow-y-auto pr-1">
+	                                                {imageProfiles.map(profile => (
+	                                                    <MenuOptionButton
+	                                                        key={profile.id}
+	                                                        label={providerLabel(profile)}
+	                                                        description={profile.provider}
+	                                                        active={profile.id === activeImageProfile.id}
+	                                                        onClick={() => {
+	                                                            onImageProfileChange(profile.id);
+	                                                            setExpandedPanel(null);
+	                                                        }}
+	                                                    />
+	                                                ))}
+	                                            </div>
+	                                        </div>
+	                                    )}
+	                                </div>
+	                            )}
 
-                            <div className="relative">
-                                <button type="button" onClick={() => setExpandedPanel(prev => (prev === 'mode' ? null : 'mode'))} className={`${triggerClass} ${expandedPanel === 'mode' ? activeTriggerClass : ''}`}>
-                                    {getModeLabel(generationMode)}
-                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="m6 9 6 6 6-6" /></svg>
-                                </button>
-                                {expandedPanel === 'mode' && <div className={popoverCardClass}><PopoverHeader title="生成类型" subtitle="选择图片、视频或首尾帧模式" /><div className="space-y-1">{(['image', 'video', 'keyframe'] as GenerationMode[]).map(mode => <MenuOptionButton key={mode} label={getModeLabel(mode)} active={generationMode === mode} onClick={() => { setGenerationMode(mode); setExpandedPanel(null); }} />)}</div></div>}
-                            </div>
-
-                            <div className="relative">
-                                <button type="button" onClick={() => setExpandedPanel(prev => (prev === 'model' ? null : 'model'))} className={`${triggerClass} ${expandedPanel === 'model' ? activeTriggerClass : ''}`}>
-                                    <span className="max-w-[150px] truncate">{getModelLabel(generationMode, selectedImageModel, selectedVideoModel)}</span>
+	                            <div className="relative">
+	                                <button type="button" onClick={() => setExpandedPanel(prev => (prev === 'model' ? null : 'model'))} className={`${triggerClass} ${expandedPanel === 'model' ? activeTriggerClass : ''}`}>
+	                                    <span className="max-w-[150px] truncate">{getModelLabel(selectedImageModel)}</span>
                                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="m6 9 6 6 6-6" /></svg>
                                 </button>
                                 {expandedPanel === 'model' && (
                                     <div className={`${popoverCardClass} w-[290px]`}>
-                                        <PopoverHeader title="模型设置" subtitle="向上弹出选择，不打断输入流程" />
-                                        <div className="max-h-[280px] space-y-1 overflow-y-auto pr-1">
-                                            <div className="px-2 pb-1 pt-1 text-[11px] font-semibold uppercase tracking-[0.16em] text-[#98A2B3]">{generationMode === 'video' ? '视频模型' : '图片模型'}</div>
+                                        <div className="max-h-[320px] space-y-1 overflow-y-auto pr-1">
                                             {currentModelOptions.map(model => (
                                                 <MenuOptionButton
                                                     key={model}
-                                                    label={model}
-                                                    active={(generationMode === 'video' ? selectedVideoModel : selectedImageModel) === model}
+                                                    label={getImageModelDisplayName(model)}
+                                                    active={selectedImageModel === model}
                                                     onClick={() => {
-                                                        generationMode === 'video' ? onVideoModelChange?.(model) : onImageModelChange?.(model);
+                                                        onImageModelChange?.(model);
                                                         setExpandedPanel(null);
                                                     }}
                                                 />
                                             ))}
+                                            <div className="h-1" />
+                                            <div className="grid grid-cols-3 gap-2 px-1">
+                                                {aspectOptions.map(ratio => (
+                                                    <button
+                                                        key={ratio}
+                                                        type="button"
+                                                        onClick={() => setImageAspectRatio(ratio)}
+                                                        className={`rounded-2xl border px-3 py-2 text-xs font-medium transition ${imageAspectRatio === ratio ? 'border-[#B2CCFF] bg-[#EEF4FF] text-[#175CD3]' : isDark ? 'border-[#2A3140] bg-[#1B2029] text-[#D0D5DD] hover:bg-[#252C39]' : 'border-[#E5E7EB] bg-[#F9FAFB] text-[#344054] hover:bg-white'}`}
+                                                    >
+                                                        {ratio}
+                                                    </button>
+                                                ))}
+                                            </div>
 
-                                            {generationMode === 'video' && (
-                                                <div className="grid grid-cols-2 gap-2 px-1 pt-3">
-                                                    {(['16:9', '9:16'] as const).map(ratio => (
-                                                        <button
-                                                            key={ratio}
-                                                            type="button"
-                                                            onClick={() => setVideoAspectRatio(ratio)}
-                                                            className={`rounded-2xl border px-3 py-2 text-sm font-medium transition ${videoAspectRatio === ratio ? 'border-[#B2CCFF] bg-[#EEF4FF] text-[#175CD3]' : isDark ? 'border-[#2A3140] bg-[#1B2029] text-[#D0D5DD] hover:bg-[#252C39]' : 'border-[#E5E7EB] bg-[#F9FAFB] text-[#344054] hover:bg-white'}`}
-                                                        >
-                                                            {ratio}
-                                                        </button>
-                                                    ))}
-                                                </div>
-                                            )}
+                                            <div className="h-1" />
+                                            <div className="grid grid-cols-4 gap-2 px-1 pb-1">
+                                                {sizeOptions.map(size => (
+                                                    <button
+                                                        key={size}
+                                                        type="button"
+                                                        onClick={() => setImageResolution(size)}
+                                                        className={`rounded-2xl border px-3 py-2 text-xs font-medium transition ${imageResolution === size ? 'border-[#B2CCFF] bg-[#EEF4FF] text-[#175CD3]' : isDark ? 'border-[#2A3140] bg-[#1B2029] text-[#D0D5DD] hover:bg-[#252C39]' : 'border-[#E5E7EB] bg-[#F9FAFB] text-[#344054] hover:bg-white'}`}
+                                                    >
+                                                        {size}
+                                                    </button>
+                                                ))}
+                                            </div>
                                         </div>
                                     </div>
                                 )}
                             </div>
-
-                            <button
-                                type="button"
-                                onClick={onAutoEnhanceToggle}
-                                title={isAutoEnhanceEnabled ? '关闭自动润色（生成前不再自动优化提示词）' : '开启自动润色（生成前自动用 LLM 优化提示词）'}
-                                className={`inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition ${
-                                    isAutoEnhanceEnabled
-                                        ? isDark
-                                            ? 'border-[#528BFF] bg-[#1E3A5F] text-[#B2CCFF] shadow-sm'
-                                            : 'border-[#84ADFF] bg-[#EEF4FF] text-[#175CD3] shadow-sm'
-                                        : isDark
-                                            ? 'border-[#2A3140] bg-[#1B2029] text-[#667085] hover:bg-[#252C39]'
-                                            : 'border-[#E5E7EB] bg-[#F5F7FA] text-[#98A2B3] hover:border-[#D0D5DD] hover:bg-white'
-                                }`}
-                            >
-                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                                    <path d="M12 3l1.912 5.813a2 2 0 0 0 1.275 1.275L21 12l-5.813 1.912a2 2 0 0 0-1.275 1.275L12 21l-1.912-5.813a2 2 0 0 0-1.275-1.275L3 12l5.813-1.912a2 2 0 0 0 1.275-1.275L12 3Z" />
-                                </svg>
-                                {isAutoEnhanceEnabled ? '润色 ON' : '润色'}
-                            </button>
 
                             <div className="relative">
                                 <button type="button" onClick={() => setExpandedPanel(prev => (prev === 'more' ? null : 'more'))} className={`${triggerClass} ${expandedPanel === 'more' ? activeTriggerClass : ''}`}>
@@ -582,11 +555,9 @@ export const PromptBar: React.FC<PromptBarProps> = ({
                                 </button>
                                 {expandedPanel === 'more' && (
                                     <div className={`${popoverCardClass} left-auto right-0 w-[320px]`}>
-                                        <PopoverHeader title="更多操作" subtitle="把次级能力收进来，底部按钮保持简洁" />
                                         <div className="space-y-1">
                                             <MenuOptionButton
                                                 label="上传参考图"
-                                                description="点击选择，或直接把图片拖到输入框"
                                                 onClick={() => {
                                                     fileInputRef.current?.click();
                                                     setExpandedPanel(null);
@@ -596,7 +567,6 @@ export const PromptBar: React.FC<PromptBarProps> = ({
                                             {onLockCharacterFromSelection && (
                                                 <MenuOptionButton
                                                     label="从当前选择锁定角色"
-                                                    description={canLockCharacter ? '把当前图片保存为后续生成参考' : '先选中一张图片元素'}
                                                     onClick={() => onLockCharacterFromSelection()}
                                                 />
                                             )}
@@ -609,7 +579,7 @@ export const PromptBar: React.FC<PromptBarProps> = ({
                                                 </>
                                             )}
 
-                                            <MenuOptionButton label="保存当前提示词" description="存成一个可复用效果" onClick={handleSaveEffect} />
+                                            <MenuOptionButton label="保存当前提示词" onClick={handleSaveEffect} />
 
                                             {userEffects.length > 0 && (
                                                 <div className="max-h-40 space-y-1 overflow-y-auto pt-2 pr-1">
@@ -657,9 +627,9 @@ export const PromptBar: React.FC<PromptBarProps> = ({
                     <button
                         type="button"
                         onClick={() => {
-                            if (prompt.trim() && !isLoading) onGenerate();
+                            if (prompt.trim()) onGenerate();
                         }}
-                        disabled={isLoading || !prompt.trim()}
+                        disabled={!prompt.trim()}
                         aria-label={t('promptBar.generate')}
                         title={t('promptBar.generate')}
                         className={`flex h-9 min-w-[72px] items-center justify-center rounded-xl px-3 transition disabled:cursor-not-allowed ${isDark ? 'bg-[#F3F4F6] text-[#111827] hover:bg-white disabled:bg-[#3A4458] disabled:text-[#98A2B3]' : 'bg-[#111827] text-white hover:bg-[#0F172A] disabled:bg-[#D0D5DD]'}`}
@@ -683,4 +653,4 @@ export const PromptBar: React.FC<PromptBarProps> = ({
             </div>
         </div>
     );
-};
+});

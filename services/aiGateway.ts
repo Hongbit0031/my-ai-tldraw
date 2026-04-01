@@ -1,5 +1,10 @@
-import type { AIProvider, PromptEnhanceRequest, PromptEnhanceResult, UserApiKey } from '../types';
+import type { AIProvider, PromptEnhanceRequest, PromptEnhanceResult } from '../types';
 import { enhancePromptWithGemini, generateImageFromText, validateGeminiApiKey } from './geminiService';
+
+export type ProviderAuth = {
+    apiKey: string;
+    baseUrl?: string;
+};
 
 /**
  * 通用 API Key 验证 — 根据 provider 调用对应的验证逻辑
@@ -61,15 +66,15 @@ const DEFAULT_BASE_URLS: Record<AIProvider, string> = {
     custom: '',
 };
 
-function getBaseUrl(provider: AIProvider, key?: UserApiKey) {
-    return (key?.baseUrl || DEFAULT_BASE_URLS[provider]).replace(/\/$/, '');
+function getBaseUrl(provider: AIProvider, auth?: ProviderAuth) {
+    return (auth?.baseUrl || DEFAULT_BASE_URLS[provider]).replace(/\/$/, '');
 }
 
-function requireApiKey(provider: AIProvider, key?: UserApiKey) {
-    if (!key?.key) {
+function requireApiKey(provider: AIProvider, auth?: ProviderAuth) {
+    if (!auth?.apiKey) {
         throw new Error(`未配置 ${provider} 的 API Key。请先在设置中保存。`);
     }
-    return key.key;
+    return auth.apiKey;
 }
 
 function inferPromptModeHint(request: PromptEnhanceRequest) {
@@ -129,10 +134,10 @@ async function enhancePromptWithOpenAICompatible(
     request: PromptEnhanceRequest,
     model: string,
     provider: AIProvider,
-    key?: UserApiKey
+    auth?: ProviderAuth
 ): Promise<PromptEnhanceResult> {
-    const apiKey = requireApiKey(provider, key);
-    const baseUrl = getBaseUrl(provider, key);
+    const apiKey = requireApiKey(provider, auth);
+    const baseUrl = getBaseUrl(provider, auth);
     const response = await fetch(`${baseUrl}/chat/completions`, {
         method: 'POST',
         headers: {
@@ -162,10 +167,10 @@ async function enhancePromptWithOpenAICompatible(
 async function enhancePromptWithAnthropic(
     request: PromptEnhanceRequest,
     model: string,
-    key?: UserApiKey
+    auth?: ProviderAuth
 ): Promise<PromptEnhanceResult> {
-    const apiKey = requireApiKey('anthropic', key);
-    const baseUrl = getBaseUrl('anthropic', key);
+    const apiKey = requireApiKey('anthropic', auth);
+    const baseUrl = getBaseUrl('anthropic', auth);
     const response = await fetch(`${baseUrl}/messages`, {
         method: 'POST',
         headers: {
@@ -196,35 +201,57 @@ async function enhancePromptWithAnthropic(
 export async function enhancePromptWithProvider(
     request: PromptEnhanceRequest,
     model: string,
-    key?: UserApiKey
+    authOrProvider?: ProviderAuth | AIProvider,
+    explicitProvider?: AIProvider
 ): Promise<PromptEnhanceResult> {
-    const provider = inferProviderFromModel(model);
+    // 优先使用显式传入的 provider，否则从 auth 推断，最后回退到模型名推断
+    let provider: AIProvider;
+    if (explicitProvider) {
+        provider = explicitProvider;
+    } else if (typeof authOrProvider === 'string') {
+        provider = authOrProvider;
+    } else {
+        provider = inferProviderFromModel(model);
+    }
+
+    const auth = typeof authOrProvider === 'string' ? undefined : authOrProvider;
 
     if (provider === 'google') {
         return enhancePromptWithGemini(request);
     }
 
     if (provider === 'anthropic') {
-        return enhancePromptWithAnthropic(request, model, key);
+        return enhancePromptWithAnthropic(request, model, auth);
     }
 
-    return enhancePromptWithOpenAICompatible(request, model, provider, key);
+    return enhancePromptWithOpenAICompatible(request, model, provider, auth);
 }
 
 export async function generateImageWithProvider(
     prompt: string,
     model: string,
-    key?: UserApiKey
+    authOrProvider?: ProviderAuth | AIProvider,
+    explicitProvider?: AIProvider
 ): Promise<{ newImageBase64: string | null; newImageMimeType: string | null; textResponse: string | null }> {
-    const provider = inferProviderFromModel(model);
+    // 优先使用显式传入的 provider，否则从 auth 推断，最后回退到模型名推断
+    let provider: AIProvider;
+    if (explicitProvider) {
+        provider = explicitProvider;
+    } else if (typeof authOrProvider === 'string') {
+        provider = authOrProvider;
+    } else {
+        provider = inferProviderFromModel(model);
+    }
+
+    const auth = typeof authOrProvider === 'string' ? undefined : authOrProvider;
 
     if (provider === 'google') {
         return generateImageFromText(prompt);
     }
 
     if (provider === 'openai' || provider === 'custom') {
-        const apiKey = requireApiKey(provider, key);
-        const baseUrl = getBaseUrl(provider, key);
+        const apiKey = requireApiKey(provider, auth);
+        const baseUrl = getBaseUrl(provider, auth);
         const response = await fetch(`${baseUrl}/images/generations`, {
             method: 'POST',
             headers: {
@@ -253,8 +280,8 @@ export async function generateImageWithProvider(
     }
 
     if (provider === 'stability') {
-        const apiKey = requireApiKey('stability', key);
-        const baseUrl = getBaseUrl('stability', key);
+        const apiKey = requireApiKey('stability', auth);
+        const baseUrl = getBaseUrl('stability', auth);
         const response = await fetch(`${baseUrl}/generation/stable-diffusion-xl-1024-v1-0/text-to-image`, {
             method: 'POST',
             headers: {

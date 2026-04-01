@@ -1,43 +1,42 @@
 /**
- * ConfigList — 配置列表
+ * ConfigList — ProviderProfile 列表（用于视频 capability 配置管理）
  *
- * 展示所有已保存的 API 配置，支持切换激活、编辑、测试、删除。
+ * 展示所有已保存的 Provider Profile，支持切换激活、编辑、测试、删除。
  */
 
 import React, { useState } from 'react';
-import type { APIConfig } from '../../src/types/api-config';
-import ApiClient from '../../src/utils/api-client';
+import type { ProviderProfile } from '../../types';
 
 interface ConfigListProps {
-  configs: APIConfig[];
-  activeConfigId: string | null;
+  profiles: ProviderProfile[];
+  activeProfileId: string | null;
   onSelect: (id: string) => void;
-  onEdit: (config: APIConfig) => void;
+  onEdit: (profile: ProviderProfile) => void;
   onDelete: (id: string) => void;
-  isDark: boolean;
+  onTest: (profile: ProviderProfile) => Promise<{ ok: boolean; message?: string }>;
 }
 
 export const ConfigList: React.FC<ConfigListProps> = ({
-  configs,
-  activeConfigId,
+  profiles,
+  activeProfileId,
   onSelect,
   onEdit,
   onDelete,
-  isDark,
+  onTest,
 }) => {
-  const [testResults, setTestResults] = useState<Record<string, { ok: boolean; message: string }>>({});
+  const [testResults, setTestResults] = useState<Record<string, { ok: boolean; message?: string }>>({});
   const [testingId, setTestingId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const maskKey = (key: string) => {
-    if (key.length < 10) return '****';
+    if (!key || key.length < 10) return '****';
     return `${key.slice(0, 4)}····${key.slice(-4)}`;
   };
 
-  const handleTest = async (config: APIConfig) => {
-    setTestingId(config.id);
-    const result = await ApiClient.getInstance().testConnection(config);
-    setTestResults(prev => ({ ...prev, [config.id]: result }));
+  const handleTest = async (profile: ProviderProfile) => {
+    setTestingId(profile.id);
+    const result = await onTest(profile);
+    setTestResults(prev => ({ ...prev, [profile.id]: result }));
     setTestingId(null);
   };
 
@@ -51,71 +50,63 @@ export const ConfigList: React.FC<ConfigListProps> = ({
     }
   };
 
-  const chipClass = `rounded-full border px-2.5 py-1.5 text-[11px] font-medium transition ${
-    isDark ? 'border-[#2A3140] text-[#98A2B3] hover:bg-[#252C39]' : 'border-[#E4E7EC] text-[#667085] hover:bg-[#F2F4F7]'
-  }`;
+  const chipClass =
+    'rounded-full border border-[var(--border-color)] bg-[var(--panel-soft)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] transition hover:bg-[var(--panel-muted)]';
 
-  if (configs.length === 0) {
+  if (profiles.length === 0) {
     return (
-      <div className={`rounded-2xl border border-dashed px-4 py-8 text-center text-sm ${
-        isDark ? 'border-[#3A4458] text-[#98A2B3]' : 'border-[#D0D5DD] text-[#667085]'
-      }`}>
-        <div className="mb-2 text-2xl">📋</div>
-        <div className="font-medium">还没有 API 配置</div>
-        <div className="mt-1 text-xs">点击「+ 新建」来添加你的第一个配置</div>
+      <div className="rounded-[var(--radius-card)] border border-dashed border-[var(--border-color)] bg-[var(--panel-soft)] px-4 py-8 text-center text-sm text-[var(--text-muted)]">
+        <div className="font-medium text-[var(--text-secondary)]">还没有视频 Provider 配置</div>
+        <div className="mt-1 text-xs">点击「新建」来添加你的第一个配置</div>
       </div>
     );
   }
 
   return (
-    <div className="space-y-2">
-      {configs.map(config => {
-        const isActive = config.id === activeConfigId;
-        const testResult = testResults[config.id];
+    <div className="theme-aware space-y-2">
+      {profiles.map(profile => {
+        const isActive = profile.id === activeProfileId;
+        const testResult = testResults[profile.id];
+        const models = profile.modelsByCapability.video ?? [];
+        const defaultModel = profile.defaultModelByCapability.video;
 
         return (
           <div
-            key={config.id}
-            onClick={() => onSelect(config.id)}
-            className={`cursor-pointer rounded-2xl border p-4 transition ${
+            key={profile.id}
+            onClick={() => onSelect(profile.id)}
+            className={`cursor-pointer rounded-[var(--radius-card)] border p-4 transition ${
               isActive
-                ? isDark
-                  ? 'border-[#4B5B78] bg-[#1B2330] shadow-sm'
-                  : 'border-[#B2CCFF] bg-[#EEF4FF] shadow-sm'
-                : isDark
-                  ? 'border-[#2A3140] bg-[#161A22] hover:bg-[#1B2029]'
-                  : 'border-[#E4E7EC] bg-white hover:bg-[#F9FAFB]'
+                ? 'border-[var(--border-strong)] bg-[var(--accent-bg)] shadow-[var(--shadow-soft)]'
+                : 'border-[var(--border-color)] bg-[var(--panel-strong)] hover:bg-[var(--panel-soft)]'
             }`}
           >
             <div className="flex items-start justify-between">
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2">
-                  <span className={`inline-block h-2.5 w-2.5 rounded-full ${isActive ? 'bg-green-500' : isDark ? 'bg-[#3A4458]' : 'bg-[#D0D5DD]'}`} />
-                  <span className={`text-sm font-semibold ${isDark ? 'text-[#F3F4F6]' : 'text-[#101828]'}`}>
-                    {config.name}
+                  <span className={`inline-block h-2.5 w-2.5 rounded-full ${isActive ? 'bg-[var(--success-text)]' : 'bg-[var(--border-strong)]'}`} />
+                  <span className="text-sm font-semibold text-[var(--text-primary)]">
+                    {profile.name?.trim() || profile.provider}
                   </span>
-                  <span className={`rounded-full px-2 py-0.5 text-[10px] ${
-                    isDark ? 'bg-[#1B2029] text-[#98A2B3]' : 'bg-[#F2F4F7] text-[#667085]'
-                  }`}>
-                    {config.provider === 'banana' ? 'Banana2' : config.provider === 'google_veo' ? 'Google Veo' : config.provider === 'openai_sora' ? 'OpenAI Sora' : '自定义'}
+                  <span className="rounded-full bg-[var(--panel-muted)] px-2 py-0.5 text-[10px] text-[var(--text-muted)]">
+                    {profile.provider}
                   </span>
                 </div>
 
-                <div className={`mt-1.5 text-xs font-mono ${isDark ? 'text-[#667085]' : 'text-[#98A2B3]'}`}>
-                  🔑 {maskKey(config.apiKey)}
+                <div className="mt-1.5 text-xs font-mono text-[var(--text-subtle)]">
+                  Key: {maskKey(profile.apiKey)}
                 </div>
 
                 <div className="mt-2 flex flex-wrap gap-1">
-                  {config.models.map(m => (
+                  {models.map(m => (
                     <span
                       key={m.id}
                       className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                        m.id === config.defaultModel
-                          ? isDark ? 'bg-[#1E3A5F] text-[#B2CCFF]' : 'bg-[#DBEAFE] text-[#175CD3]'
-                          : isDark ? 'bg-[#1B2029] text-[#98A2B3]' : 'bg-[#F2F4F7] text-[#667085]'
+                        m.id === defaultModel
+                          ? 'bg-[var(--accent-bg)] text-[var(--accent-text)]'
+                          : 'bg-[var(--panel-muted)] text-[var(--text-muted)]'
                       }`}
                     >
-                      🤖 {m.name}
+                      {m.name}
                     </span>
                   ))}
                 </div>
@@ -123,32 +114,32 @@ export const ConfigList: React.FC<ConfigListProps> = ({
             </div>
 
             <div className="mt-3 flex items-center gap-2" onClick={e => e.stopPropagation()}>
-              <button type="button" onClick={() => onEdit(config)} className={chipClass}>
-                ✏️ 编辑
+              <button type="button" onClick={() => onEdit(profile)} className={chipClass}>
+                编辑
               </button>
               <button
                 type="button"
-                onClick={() => handleTest(config)}
-                disabled={testingId === config.id}
+                onClick={() => handleTest(profile)}
+                disabled={testingId === profile.id}
                 className={chipClass}
               >
-                {testingId === config.id ? '⏳ 测试中...' : '🔍 测试'}
+                {testingId === profile.id ? '测试中...' : '测试'}
               </button>
               <button
                 type="button"
-                onClick={() => handleDelete(config.id)}
+                onClick={() => handleDelete(profile.id)}
                 className={`rounded-full border px-2.5 py-1.5 text-[11px] font-medium transition ${
-                  confirmDeleteId === config.id
-                    ? 'border-red-500 bg-red-500/10 text-red-400'
-                    : isDark ? 'border-[#7A271A] text-[#FDA29B] hover:bg-[#3A1616]' : 'border-[#FECACA] text-[#DC2626] hover:bg-[#FEF2F2]'
+                  confirmDeleteId === profile.id
+                    ? 'border-[var(--danger-text)] bg-[var(--danger-bg)] text-[var(--danger-text)]'
+                    : 'border-[var(--border-color)] bg-[var(--panel-soft)] text-[var(--danger-text)] hover:bg-[var(--panel-muted)]'
                 }`}
               >
-                {confirmDeleteId === config.id ? '确认删除？' : '🗑️ 删除'}
+                {confirmDeleteId === profile.id ? '确认删除？' : '删除'}
               </button>
 
               {testResult && (
-                <span className={`ml-auto text-[11px] ${testResult.ok ? 'text-green-500' : 'text-red-400'}`}>
-                  {testResult.message}
+                <span className={`ml-auto text-[11px] ${testResult.ok ? 'text-[var(--success-text)]' : 'text-[var(--danger-text)]'}`}>
+                  {testResult.message || (testResult.ok ? 'OK' : 'Error')}
                 </span>
               )}
             </div>

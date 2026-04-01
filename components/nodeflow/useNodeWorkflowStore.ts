@@ -36,7 +36,6 @@ type ClipboardData = {
   anchor: XYPosition;
 };
 
-type AlignMode = 'left' | 'center' | 'right' | 'top' | 'middle' | 'bottom';
 type DistributeMode = 'horizontal' | 'vertical';
 
 type DragState =
@@ -504,39 +503,6 @@ export function useNodeWorkflowStore() {
     setSelectedGroupId(null);
   };
 
-  const alignSelectedNodes = (mode: AlignMode) => {
-    if (selectedNodeIds.length < 2) return;
-    const idSet = new Set(selectedNodeIds);
-    const selectedNodes = graph.nodes.filter((node) => idSet.has(node.id));
-    if (selectedNodes.length < 2) return;
-
-    const left = Math.min(...selectedNodes.map((node) => node.x));
-    const top = Math.min(...selectedNodes.map((node) => node.y));
-    const right = Math.max(...selectedNodes.map((node) => node.x + NODE_DEFS[node.kind].width));
-    const bottom = Math.max(...selectedNodes.map((node) => node.y + NODE_DEFS[node.kind].height));
-    const center = (left + right) / 2;
-    const middle = (top + bottom) / 2;
-
-    commitGraph((prev) => {
-      const nextNodes = prev.nodes.map((node) => {
-        if (!idSet.has(node.id)) return node;
-        const width = NODE_DEFS[node.kind].width;
-        const height = NODE_DEFS[node.kind].height;
-        if (mode === 'left') return { ...node, x: snapPosition({ x: left, y: node.y }).x };
-        if (mode === 'center') return { ...node, x: snapPosition({ x: center - width / 2, y: node.y }).x };
-        if (mode === 'right') return { ...node, x: snapPosition({ x: right - width, y: node.y }).x };
-        if (mode === 'top') return { ...node, y: snapPosition({ x: node.x, y: top }).y };
-        if (mode === 'middle') return { ...node, y: snapPosition({ x: node.x, y: middle - height / 2 }).y };
-        return { ...node, y: snapPosition({ x: node.x, y: bottom - height }).y };
-      });
-      return {
-        ...prev,
-        nodes: nextNodes,
-        groups: updateGroupsWithNodes(prev.groups, nextNodes),
-      };
-    });
-  };
-
   const distributeSelectedNodes = (mode: DistributeMode) => {
     if (selectedNodeIds.length < 3) return;
     const idSet = new Set(selectedNodeIds);
@@ -650,10 +616,8 @@ export function useNodeWorkflowStore() {
     copySelection,
     cutSelection,
     pasteFromClipboard,
-    alignSelectedNodes,
     distributeSelectedNodes,
     undo,
     redo,
   };
 }
-

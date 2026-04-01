@@ -33,6 +33,8 @@ const getElementIcon = (element: Element): React.ReactNode => {
             return <svg {...commonProps}><rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><circle cx="8.5" cy="8.5" r="1.5"></circle><polyline points="21 15 16 10 5 21"></polyline></svg>;
         case 'video': 
             return <svg {...commonProps}><path d="m22 8-6 4 6 4V8Z"/><rect x="2" y="6" width="14" height="12" rx="2" ry="2"/></svg>;
+        case 'generationNode':
+            return <svg {...commonProps}><rect x="3" y="4" width="18" height="16" rx="3" ry="3"></rect><line x1="7" y1="9" x2="17" y2="9"></line><line x1="7" y1="13" x2="14" y2="13"></line><line x1="7" y1="17" x2="11" y2="17"></line></svg>;
         case 'text': 
             return <svg {...commonProps}><polyline points="4 7 4 4 20 4 20 7"></polyline><line x1="9" y1="20" x2="15" y2="20"></line><line x1="12" y1="4" x2="12" y2="20"></line></svg>;
         case 'shape':
@@ -150,7 +152,7 @@ const LayerItem: React.FC<{
     );
 };
 
-export const LayerPanel: React.FC<LayerPanelProps> = ({ isOpen, onClose, elements, selectedElementIds, onSelectElement, onToggleVisibility, onToggleLock, onRenameElement, onReorder }) => {
+export const LayerPanel = React.memo(function LayerPanel({ isOpen, onClose, elements, selectedElementIds, onSelectElement, onToggleVisibility, onToggleLock, onRenameElement, onReorder }: LayerPanelProps) {
     const panelRef = useRef<HTMLDivElement>(null);
     const [dragOverId, setDragOverId] = useState<string | null>(null);
 
@@ -268,4 +270,4 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({ isOpen, onClose, element
             </div>
         </div>
     );
-};
+});

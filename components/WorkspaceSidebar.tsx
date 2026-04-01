@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import type { Board, Element } from '../types';
 
 interface WorkspaceSidebarProps {
@@ -40,6 +41,8 @@ function getElementIcon(element: Element) {
             return <svg {...iconProps}><rect x="3" y="3" width="18" height="18" rx="2" /><circle cx="8.5" cy="8.5" r="1.5" /><path d="m21 15-5-5L5 21" /></svg>;
         case 'video':
             return <svg {...iconProps}><path d="m22 8-6 4 6 4V8Z" /><rect x="2" y="6" width="14" height="12" rx="2" /></svg>;
+        case 'generationNode':
+            return <svg {...iconProps}><rect x="3" y="4" width="18" height="16" rx="3" /><path d="M7 9h10" /><path d="M7 13h6" /><path d="M7 17h4" /></svg>;
         case 'text':
             return <svg {...iconProps}><path d="M4 7V4h16v3" /><path d="M12 4v16" /><path d="M9 20h6" /></svg>;
         case 'shape':
@@ -69,6 +72,7 @@ function getElementLabel(element: Element): string {
     const fallback: Record<Element['type'], string> = {
         image: '图片',
         video: '视频',
+        generationNode: '生成节点',
         text: '文字',
         shape: '形状',
         path: '画笔',
@@ -81,22 +85,35 @@ function getElementLabel(element: Element): string {
 }
 
 const BoardMenu: React.FC<{
+    top: number;
+    left: number;
+    panelRef: React.RefObject<HTMLDivElement>;
     onRename: () => void;
     onDuplicate: () => void;
     onDelete: () => void;
-}> = ({ onRename, onDuplicate, onDelete }) => (
-    <div className="absolute right-0 top-full z-20 mt-2 w-32 rounded-2xl border border-neutral-200 bg-white p-1 shadow-xl">
-        <button type="button" onClick={onRename} className="block w-full rounded-xl px-3 py-2 text-left text-sm text-neutral-700 transition hover:bg-neutral-100">
-            Rename
-        </button>
-        <button type="button" onClick={onDuplicate} className="block w-full rounded-xl px-3 py-2 text-left text-sm text-neutral-700 transition hover:bg-neutral-100">
-            Duplicate
-        </button>
-        <button type="button" onClick={onDelete} className="block w-full rounded-xl px-3 py-2 text-left text-sm text-rose-600 transition hover:bg-rose-50">
-            Delete
-        </button>
-    </div>
-);
+}> = ({ top, left, panelRef, onRename, onDuplicate, onDelete }) => {
+    const menu = (
+        <div
+            ref={panelRef}
+            className="fixed z-[220] w-32 rounded-2xl border border-neutral-200 bg-white p-1 shadow-xl"
+            style={{ top, left }}
+            onClick={event => event.stopPropagation()}
+        >
+            <button type="button" onClick={onRename} className="block w-full rounded-xl px-3 py-2 text-left text-sm text-neutral-700 transition hover:bg-neutral-100">
+                Rename
+            </button>
+            <button type="button" onClick={onDuplicate} className="block w-full rounded-xl px-3 py-2 text-left text-sm text-neutral-700 transition hover:bg-neutral-100">
+                Duplicate
+            </button>
+            <button type="button" onClick={onDelete} className="block w-full rounded-xl px-3 py-2 text-left text-sm text-rose-600 transition hover:bg-rose-50">
+                Delete
+            </button>
+        </div>
+    );
+
+    if (typeof document === 'undefined') return null;
+    return createPortal(menu, document.body);
+};
 
 const BoardRow: React.FC<{
     board: Board;
@@ -110,8 +127,10 @@ const BoardRow: React.FC<{
     const [isEditing, setIsEditing] = useState(false);
     const [name, setName] = useState(board.name);
     const [menuOpen, setMenuOpen] = useState(false);
+    const [menuPosition, setMenuPosition] = useState({ top: 0, left: 0 });
     const inputRef = useRef<HTMLInputElement>(null);
-    const menuRef = useRef<HTMLDivElement>(null);
+    const menuAnchorRef = useRef<HTMLDivElement>(null);
+    const menuPanelRef = useRef<HTMLDivElement>(null);
 
     useEffect(() => {
         setName(board.name);
@@ -126,14 +145,42 @@ const BoardRow: React.FC<{
 
     useEffect(() => {
         const handleOutsideClick = (event: MouseEvent) => {
-            if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
+            const target = event.target as Node;
+            if (menuAnchorRef.current?.contains(target)) return;
+            if (menuPanelRef.current?.contains(target)) return;
+            if (menuOpen) {
                 setMenuOpen(false);
             }
         };
 
         document.addEventListener('mousedown', handleOutsideClick);
         return () => document.removeEventListener('mousedown', handleOutsideClick);
-    }, []);
+    }, [menuOpen]);
+
+    useEffect(() => {
+        if (!menuOpen || !menuAnchorRef.current) return;
+
+        const updateMenuPosition = () => {
+            const rect = menuAnchorRef.current?.getBoundingClientRect();
+            if (!rect) return;
+
+            const menuWidth = 128;
+            const gap = 8;
+            const viewportPadding = 12;
+            const left = Math.max(viewportPadding, Math.min(window.innerWidth - menuWidth - viewportPadding, rect.right - menuWidth));
+            const top = Math.max(viewportPadding, rect.bottom + gap);
+
+            setMenuPosition({ top, left });
+        };
+
+        updateMenuPosition();
+        window.addEventListener('resize', updateMenuPosition);
+        window.addEventListener('scroll', updateMenuPosition, true);
+        return () => {
+            window.removeEventListener('resize', updateMenuPosition);
+            window.removeEventListener('scroll', updateMenuPosition, true);
+        };
+    }, [menuOpen]);
 
     const submitRename = () => {
         setIsEditing(false);
@@ -189,7 +236,7 @@ const BoardRow: React.FC<{
                     {board.elements.length} items
                 </div>
             </div>
-            <div className="relative" ref={menuRef}>
+            <div className="relative" ref={menuAnchorRef}>
                 <button
                     type="button"
                     onClick={(event) => {
@@ -210,6 +257,9 @@ const BoardRow: React.FC<{
                 </button>
                 {menuOpen && (
                     <BoardMenu
+                        top={menuPosition.top}
+                        left={menuPosition.left}
+                        panelRef={menuPanelRef}
                         onRename={() => {
                             setMenuOpen(false);
                             setIsEditing(true);
@@ -340,7 +390,7 @@ const LayerRow: React.FC<{
     );
 };
 
-export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
+export const WorkspaceSidebar = React.memo(function WorkspaceSidebar({
     isOpen,
     onToggle,
     outerGap,
@@ -360,10 +410,11 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
     onToggleLock,
     onRenameElement,
     onReorder,
-}) => {
+}: WorkspaceSidebarProps) {
     const [dragOverId, setDragOverId] = useState<string | null>(null);
 
     const orderedElements = useMemo(() => [...elements].reverse(), [elements]);
+    const thumbnailCacheRef = useRef(new Map<string, { source: Board['elements']; thumbnail: string }>());
 
     const handleDragStart = (event: React.DragEvent<HTMLDivElement>, id: string) => {
         event.dataTransfer.setData('text/plain', id);
@@ -390,6 +441,16 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
         if (draggedId && draggedId !== targetId) {
             onReorder(draggedId, targetId, position);
         }
+    };
+
+    const getBoardThumbnail = (board: Board) => {
+        const cached = thumbnailCacheRef.current.get(board.id);
+        if (cached && cached.source === board.elements) {
+            return cached.thumbnail;
+        }
+        const thumbnail = generateBoardThumbnail(board.elements);
+        thumbnailCacheRef.current.set(board.id, { source: board.elements, thumbnail });
+        return thumbnail;
     };
 
     const renderLayers = (items: Element[], level = 0, parentId?: string): React.ReactNode =>
@@ -474,7 +535,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
                                 key={board.id}
                                 board={board}
                                 isActive={board.id === activeBoardId}
-                                thumbnail={generateBoardThumbnail(board.elements)}
+                                thumbnail={getBoardThumbnail(board)}
                                 onClick={() => onSwitchBoard(board.id)}
                                 onRename={(name) => onRenameBoard(board.id, name)}
                                 onDuplicate={() => onDuplicateBoard(board.id)}
@@ -514,4 +575,4 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
             </div>
         </div>
     );
-};
+});

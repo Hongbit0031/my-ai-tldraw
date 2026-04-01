@@ -123,10 +123,10 @@ const BoardItem: React.FC<{
 };
 
 
-export const BoardPanel: React.FC<BoardPanelProps> = ({ 
+export const BoardPanel = React.memo(function BoardPanel({ 
     isOpen, onClose, boards, activeBoardId, onSwitchBoard, onAddBoard, 
     onRenameBoard, onDuplicateBoard, onDeleteBoard, generateBoardThumbnail 
-}) => {
+}: BoardPanelProps) {
     if (!isOpen) return null;
 
     return (
@@ -161,4 +161,4 @@ export const BoardPanel: React.FC<BoardPanelProps> = ({
             </div>
         </div>
     );
-};
+});

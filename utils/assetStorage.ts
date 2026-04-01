@@ -40,9 +40,21 @@
  */
 
 import type { AssetLibrary, AssetItem, AssetCategory } from '../types';
+import { appStore } from './localforageStore';
 
 // localStorage 存储键名（带版本号）
 const STORAGE_KEY = 'making.assetLibrary.v1';
+
+export const migrateAssetLibraryFromLocalStorage = async () => {
+    try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (!raw) return;
+        await appStore.setItem(STORAGE_KEY, raw);
+        localStorage.removeItem(STORAGE_KEY);
+    } catch (err) {
+        console.warn('Asset library migration skipped:', err);
+    }
+};
 
 /**
  * 【函数】加载素材库
@@ -62,9 +74,9 @@ const STORAGE_KEY = 'making.assetLibrary.v1';
  * - 解析失败时返回空结构
  * - 缺少分类时补充空数组
  */
-export const loadAssetLibrary = (): AssetLibrary => {
+export const loadAssetLibrary = async (): Promise<AssetLibrary> => {
     try {
-        const raw = localStorage.getItem(STORAGE_KEY);
+        const raw = await appStore.getItem<string>(STORAGE_KEY);
         if (!raw) return { character: [], scene: [], prop: [] };
         
         const parsed = JSON.parse(raw) as AssetLibrary;
@@ -74,7 +86,8 @@ export const loadAssetLibrary = (): AssetLibrary => {
             scene: parsed.scene || [],
             prop: parsed.prop || [],
         };
-    } catch {
+    } catch (err) {
+        console.error('Load asset library failed:', err);
         // 解析失败时返回空结构（容错处理）
         return { character: [], scene: [], prop: [] };
     }
@@ -96,8 +109,8 @@ export const loadAssetLibrary = (): AssetLibrary => {
  * - Base64 图片数据会占用较多空间
  * - 生产环境可考虑使用 IndexedDB 或云存储
  */
-export const saveAssetLibrary = (lib: AssetLibrary) => {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(lib));
+export const saveAssetLibrary = async (lib: AssetLibrary) => {
+    await appStore.setItem(STORAGE_KEY, JSON.stringify(lib));
 };
 
 /**
@@ -127,7 +140,7 @@ export const addAsset = (lib: AssetLibrary, item: AssetItem): AssetLibrary => {
         [item.category]: [item, ...lib[item.category]] 
     } as AssetLibrary;
     
-    saveAssetLibrary(next);  // 自动保存
+    saveAssetLibrary(next).catch(err => console.error('Persist asset library failed:', err));  // 自动保存
     return next;
 };
 
@@ -158,7 +171,7 @@ export const removeAsset = (lib: AssetLibrary, category: AssetCategory, id: stri
         [category]: lib[category].filter(a => a.id !== id) 
     } as AssetLibrary;
     
-    saveAssetLibrary(next);  // 自动保存
+    saveAssetLibrary(next).catch(err => console.error('Persist asset library failed:', err));  // 自动保存
     return next;
 };
 
@@ -192,8 +205,6 @@ export const renameAsset = (lib: AssetLibrary, category: AssetCategory, id: stri
         [category]: lib[category].map(a => a.id === id ? { ...a, name } : a) 
     } as AssetLibrary;
     
-    saveAssetLibrary(next);  // 自动保存
+    saveAssetLibrary(next).catch(err => console.error('Persist asset library failed:', err));  // 自动保存
     return next;
 };
-
-

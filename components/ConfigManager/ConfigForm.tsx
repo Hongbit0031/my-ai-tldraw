@@ -1,5 +1,5 @@
 /**
- * ConfigForm — 新建 / 编辑配置弹窗
+ * ConfigForm — 新建 / 编辑 ProviderProfile（用于视频 capability）
  *
  * - 快捷预设按钮：Banana / Veo / Sora / 自定义
  * - 表单字段：名称、API KEY、基础地址、额外字段（如 projectId）
@@ -7,55 +7,66 @@
  * - 测试连接
  */
 
-import React, { useEffect, useState } from 'react';
-import type { APIConfig, ModelItem, ProviderType } from '../../src/types/api-config';
-import { PROVIDER_PRESETS } from '../../src/types/api-config';
-import ApiClient from '../../src/utils/api-client';
+import React, { useEffect, useMemo, useState } from 'react';
+import type { AIProvider, ProviderModelOption, ProviderProfile } from '../../types';
+import { getDefaultBaseUrl, getExtraFields, getRecommendedModels } from '../../src/provider/catalog';
+import { validateApiKey } from '../../services/aiGateway';
+
+type VideoProvider = Extract<AIProvider, 'openai' | 'google' | 'banana' | 'custom'>;
 
 interface ConfigFormProps {
   /** 编辑时传入已有配置，新建时传 null */
-  editConfig: APIConfig | null;
-  onSave: (draft: Omit<APIConfig, 'id' | 'createdAt' | 'updatedAt'>) => void;
-  onUpdate: (id: string, patch: Partial<Omit<APIConfig, 'id' | 'createdAt'>>) => void;
+  editProfile: ProviderProfile | null;
+  onSave: (draft: Omit<ProviderProfile, 'id' | 'createdAt' | 'updatedAt' | 'statusByCapability'>) => void;
+  onUpdate: (id: string, patch: Partial<Omit<ProviderProfile, 'id' | 'createdAt'>>) => void;
   onClose: () => void;
-  isDark: boolean;
 }
 
 export const ConfigForm: React.FC<ConfigFormProps> = ({
-  editConfig,
+  editProfile,
   onSave,
   onUpdate,
   onClose,
-  isDark,
 }) => {
-  const isEditing = !!editConfig;
+  const isEditing = !!editProfile;
 
-  const [provider, setProvider] = useState<ProviderType>(editConfig?.provider ?? 'openai_sora');
-  const [name, setName] = useState(editConfig?.name ?? '');
-  const [apiKey, setApiKey] = useState(editConfig?.apiKey ?? '');
-  const [apiBaseUrl, setApiBaseUrl] = useState(editConfig?.apiBaseUrl ?? PROVIDER_PRESETS.openai_sora.baseUrl);
-  const [models, setModels] = useState<ModelItem[]>(editConfig?.models ?? []);
-  const [defaultModel, setDefaultModel] = useState(editConfig?.defaultModel ?? '');
-  const [extraConfig, setExtraConfig] = useState<Record<string, string>>(editConfig?.extraConfig ?? {});
+  const [provider, setProvider] = useState<VideoProvider>(
+    (editProfile?.provider as VideoProvider) ?? 'openai',
+  );
+  const [name, setName] = useState(editProfile?.name ?? '');
+  const [apiKey, setApiKey] = useState(editProfile?.apiKey ?? '');
+  const [baseUrl, setBaseUrl] = useState(editProfile?.baseUrl ?? getDefaultBaseUrl(provider, 'video'));
+  const [models, setModels] = useState<ProviderModelOption[]>(editProfile?.modelsByCapability.video ?? []);
+  const [defaultModel, setDefaultModel] = useState(editProfile?.defaultModelByCapability.video ?? '');
+  const [extraConfig, setExtraConfig] = useState<Record<string, string>>(editProfile?.extraConfig ?? {});
   const [showKey, setShowKey] = useState(false);
   const [newModelId, setNewModelId] = useState('');
   const [newModelName, setNewModelName] = useState('');
-  const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const [testResult, setTestResult] = useState<{ ok: boolean; message?: string } | null>(null);
   const [isTesting, setIsTesting] = useState(false);
 
-  const preset = PROVIDER_PRESETS[provider];
+  const presets = useMemo(
+    () =>
+      [
+        { key: 'banana', label: 'Banana2' },
+        { key: 'google', label: 'Google Veo' },
+        { key: 'openai', label: 'OpenAI Sora' },
+        { key: 'custom', label: '自定义' },
+      ] as Array<{ key: VideoProvider; label: string }>,
+    [],
+  );
 
-  // 切换预设时自动填入
-  const applyPreset = (p: ProviderType) => {
-    const ps = PROVIDER_PRESETS[p];
+  const applyPreset = (p: VideoProvider) => {
     setProvider(p);
-    setApiBaseUrl(ps.baseUrl);
-    setModels(ps.models.map(m => ({ ...m })));
-    setDefaultModel(ps.models[0]?.id ?? '');
+    setBaseUrl(getDefaultBaseUrl(p, 'video'));
+    const recommended = getRecommendedModels(p, 'video');
+    setModels(recommended.map(m => ({ ...m })));
+    setDefaultModel(recommended[0]?.id ?? '');
     setExtraConfig({});
     setTestResult(null);
-    if (!name || Object.values(PROVIDER_PRESETS).some(pr => pr.name === name)) {
-      setName(ps.name);
+    if (!name || presets.some(pr => pr.label === name)) {
+      const next = presets.find(pr => pr.key === p)?.label ?? p;
+      setName(next);
     }
   };
 
@@ -66,7 +77,7 @@ export const ConfigForm: React.FC<ConfigFormProps> = ({
 
   const addModel = () => {
     const id = newModelId.trim();
-    const nm = newModelName.trim() || id;
+    const nm = (newModelName.trim() || id).trim();
     if (!id || models.some(m => m.id === id)) return;
     const next = [...models, { id, name: nm }];
     setModels(next);
@@ -82,105 +93,112 @@ export const ConfigForm: React.FC<ConfigFormProps> = ({
   };
 
   const handleTest = async () => {
+    const apiKeyTrimmed = apiKey.trim();
+    if (!apiKeyTrimmed) {
+      setTestResult({ ok: false, message: 'API Key 为空' });
+      return;
+    }
+
     setIsTesting(true);
     setTestResult(null);
-    const draft: APIConfig = {
-      id: 'test',
-      name,
-      provider,
-      apiKey,
-      apiBaseUrl,
-      models,
-      defaultModel,
-      extraConfig,
-      createdAt: 0,
-      updatedAt: 0,
-    };
-    const result = await ApiClient.getInstance().testConnection(draft);
+
+    // Special case: Google video requires projectId and uses Vertex endpoint.
+    if (provider === 'google') {
+      const projectId = (extraConfig.projectId || '').trim();
+      if (!projectId) {
+        setIsTesting(false);
+        setTestResult({ ok: false, message: '缺少字段：projectId' });
+        return;
+      }
+      try {
+        const url = `${(baseUrl || getDefaultBaseUrl('google', 'video')).replace(/\/$/, '')}/projects/${projectId}/locations/us-central1/publishers/google/models`;
+        const res = await fetch(url, { method: 'GET', headers: { Authorization: `Bearer ${apiKeyTrimmed}` } });
+        setTestResult(res.ok ? { ok: true, message: '连接成功 ✓' } : { ok: false, message: `HTTP ${res.status}` });
+      } catch (err) {
+        setTestResult({ ok: false, message: err instanceof Error ? err.message : '网络错误' });
+      } finally {
+        setIsTesting(false);
+      }
+      return;
+    }
+
+    const result = await validateApiKey(provider, apiKeyTrimmed, baseUrl.trim() || undefined);
     setTestResult(result);
     setIsTesting(false);
   };
 
   const handleSubmit = () => {
     if (!name.trim() || !apiKey.trim()) return;
-    const payload = {
-      name: name.trim(),
+    const payload: Omit<ProviderProfile, 'id' | 'createdAt' | 'updatedAt' | 'statusByCapability'> = {
       provider,
+      capabilities: ['video'],
       apiKey: apiKey.trim(),
-      apiBaseUrl: apiBaseUrl.trim(),
-      models,
-      defaultModel: defaultModel || models[0]?.id || '',
+      baseUrl: baseUrl.trim() || undefined,
+      name: name.trim(),
+      modelsByCapability: { video: models },
+      defaultModelByCapability: { video: defaultModel || models[0]?.id || '' },
       extraConfig: Object.keys(extraConfig).length > 0 ? extraConfig : undefined,
     };
 
-    if (isEditing && editConfig) {
-      onUpdate(editConfig.id, payload);
+    if (isEditing && editProfile) {
+      onUpdate(editProfile.id, payload);
     } else {
-      onSave(payload as Omit<APIConfig, 'id' | 'createdAt' | 'updatedAt'>);
+      onSave(payload);
     }
     onClose();
   };
 
-  const inputClass = `w-full rounded-2xl border px-3 py-2.5 text-sm outline-none transition ${
-    isDark
-      ? 'border-[#2A3140] bg-[#161A22] text-[#F3F4F6] placeholder:text-[#667085] focus:border-[#4B5B78]'
-      : 'border-[#E4E7EC] bg-white text-[#344054] placeholder:text-[#98A2B3] focus:border-[#98A2B3]'
-  }`;
+  const inputClass =
+    'w-full rounded-[var(--radius-control)] border border-[var(--border-color)] bg-[var(--panel-strong)] px-3 py-2.5 text-sm text-[var(--text-primary)] outline-none transition placeholder:text-[var(--text-subtle)] focus:border-[var(--border-strong)]';
 
-  const chipClass = `rounded-full border px-3 py-2 text-xs font-medium transition cursor-pointer`;
-  const presetChipActive = isDark
-    ? 'border-[#4B5B78] bg-[#1B2330] text-[#7CB4FF]'
-    : 'border-[#1D4ED8] bg-[#EFF6FF] text-[#1D4ED8]';
-  const presetChipDefault = isDark
-    ? 'border-[#2A3140] bg-[#1B2029] text-[#D0D5DD] hover:bg-[#252C39]'
-    : 'border-[#E4E7EC] bg-[#F8FAFC] text-[#475467] hover:bg-[#F2F4F7]';
+  const chipBase =
+    'rounded-full border border-[var(--border-color)] bg-[var(--panel-soft)] px-3 py-2 text-xs font-medium text-[var(--text-secondary)] transition hover:bg-[var(--panel-muted)]';
+  const chipActive =
+    'border-[var(--border-strong)] bg-[var(--accent-bg)] text-[var(--accent-text)] hover:bg-[var(--accent-bg)]';
+
+  const extraFields = getExtraFields(provider, 'video');
 
   return (
-    <div className="fixed inset-0 z-[110] flex items-center justify-center bg-black/40 backdrop-blur-sm" onClick={onClose}>
+    <div
+      className="theme-aware fixed inset-0 z-[110] flex items-center justify-center bg-black/35 backdrop-blur-sm"
+      onClick={onClose}
+    >
       <div
-        className={`relative max-h-[88vh] w-[92%] max-w-[520px] overflow-y-auto rounded-[28px] border p-6 shadow-[0_40px_120px_rgba(15,23,42,0.18)] ${
-          isDark ? 'border-[#2A3140] bg-[#12151B]' : 'border-[#E4E7EC] bg-white'
-        }`}
+        className="relative max-h-[88vh] w-[92%] max-w-[560px] overflow-y-auto rounded-[var(--radius-panel)] border border-[var(--border-color)] bg-[var(--panel-bg)] p-6 shadow-[var(--shadow-elevated)]"
         onClick={e => e.stopPropagation()}
       >
-        {/* Header */}
         <div className="mb-5 flex items-center justify-between">
-          <h3 className={`text-lg font-semibold ${isDark ? 'text-[#F3F4F6]' : 'text-[#101828]'}`}>
-            {isEditing ? '✏️ 编辑配置' : '➕ 新建配置'}
+          <h3 className="text-lg font-semibold text-[var(--text-primary)]">
+            {isEditing ? '编辑视频 Provider' : '新建视频 Provider'}
           </h3>
           <button
             type="button"
             onClick={onClose}
-            className={`flex h-9 w-9 items-center justify-center rounded-2xl border transition ${
-              isDark ? 'border-[#2A3140] text-[#98A2B3] hover:bg-[#1B2029]' : 'border-[#E4E7EC] text-[#667085] hover:bg-[#F9FAFB]'
-            }`}
+            className="flex h-10 w-10 items-center justify-center rounded-[var(--radius-control)] border border-[var(--border-color)] text-[var(--text-muted)] transition hover:bg-[var(--panel-muted)]"
           >
             ×
           </button>
         </div>
 
-        {/* 快捷预设 */}
         <div className="mb-4">
-          <div className={`mb-2 text-xs font-medium ${isDark ? 'text-[#98A2B3]' : 'text-[#667085]'}`}>快捷选择</div>
+          <div className="mb-2 text-xs font-medium text-[var(--text-muted)]">快捷选择</div>
           <div className="flex flex-wrap gap-2">
-            {(Object.keys(PROVIDER_PRESETS) as ProviderType[]).map(p => (
+            {presets.map(p => (
               <button
-                key={p}
+                key={p.key}
                 type="button"
-                onClick={() => applyPreset(p)}
-                className={`${chipClass} ${provider === p ? presetChipActive : presetChipDefault}`}
+                onClick={() => applyPreset(p.key)}
+                className={`${chipBase} ${provider === p.key ? chipActive : ''}`}
               >
-                {PROVIDER_PRESETS[p].name}
+                {p.label}
               </button>
             ))}
           </div>
         </div>
 
         <div className="space-y-3">
-          {/* 配置名称 */}
           <input value={name} onChange={e => setName(e.target.value)} placeholder="配置名称" className={inputClass} />
 
-          {/* API KEY */}
           <div className="flex gap-2">
             <input
               value={apiKey}
@@ -192,21 +210,17 @@ export const ConfigForm: React.FC<ConfigFormProps> = ({
             <button
               type="button"
               onClick={() => setShowKey(v => !v)}
-              className={`shrink-0 rounded-2xl border px-3 py-2 text-xs font-medium transition ${
-                isDark ? 'border-[#2A3140] text-[#98A2B3] hover:bg-[#252C39]' : 'border-[#E4E7EC] text-[#667085] hover:bg-[#F2F4F7]'
-              }`}
+              className="shrink-0 rounded-[var(--radius-control)] border border-[var(--border-color)] bg-[var(--panel-soft)] px-3 py-2 text-xs font-medium text-[var(--text-secondary)] transition hover:bg-[var(--panel-muted)]"
             >
-              {showKey ? '👁️' : '🔒'}
+              {showKey ? '隐藏' : '显示'}
             </button>
           </div>
 
-          {/* API 地址 */}
-          <input value={apiBaseUrl} onChange={e => setApiBaseUrl(e.target.value)} placeholder="API 基础地址" className={inputClass} />
+          <input value={baseUrl} onChange={e => setBaseUrl(e.target.value)} placeholder="API 基础地址" className={inputClass} />
 
-          {/* 额外字段 */}
-          {preset.extraFields.map(field => (
+          {extraFields.map(field => (
             <div key={field}>
-              <div className={`mb-1 text-xs font-medium ${isDark ? 'text-[#D0D5DD]' : 'text-[#344054]'}`}>{field}</div>
+              <div className="mb-1 text-xs font-medium text-[var(--text-secondary)]">{field}</div>
               <input
                 value={extraConfig[field] ?? ''}
                 onChange={e => setExtraConfig(prev => ({ ...prev, [field]: e.target.value }))}
@@ -216,31 +230,28 @@ export const ConfigForm: React.FC<ConfigFormProps> = ({
             </div>
           ))}
 
-          {/* 模型列表 */}
           <div>
-            <div className={`mb-2 text-xs font-semibold ${isDark ? 'text-[#D0D5DD]' : 'text-[#344054]'}`}>── 可用模型 ──</div>
+            <div className="mb-2 text-xs font-semibold text-[var(--text-secondary)]">可用模型</div>
             <div className="space-y-1.5">
               {models.map(m => (
                 <div
                   key={m.id}
-                  className={`flex items-center justify-between rounded-xl border px-3 py-2 ${
-                    isDark ? 'border-[#2A3140] bg-[#161A22]' : 'border-[#E4E7EC] bg-[#F9FAFB]'
-                  }`}
+                  className="flex items-center justify-between rounded-[var(--radius-control)] border border-[var(--border-color)] bg-[var(--panel-strong)] px-3 py-2"
                 >
                   <div className="min-w-0 flex-1">
-                    <span className={`text-sm font-medium ${isDark ? 'text-[#F3F4F6]' : 'text-[#101828]'}`}>{m.name}</span>
-                    <span className={`ml-2 text-xs ${isDark ? 'text-[#667085]' : 'text-[#98A2B3]'}`}>({m.id})</span>
+                    <span className="text-sm font-medium text-[var(--text-primary)]">{m.name}</span>
+                    <span className="ml-2 text-xs text-[var(--text-subtle)]">({m.id})</span>
                   </div>
                   <div className="flex items-center gap-2">
                     {m.id === defaultModel ? (
-                      <span className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                        isDark ? 'bg-[#123524] text-[#75E0A7]' : 'bg-[#ECFDF3] text-[#027A48]'
-                      }`}>默认</span>
+                      <span className="rounded-full bg-[var(--success-bg)] px-2 py-0.5 text-[10px] font-medium text-[var(--success-text)]">
+                        默认
+                      </span>
                     ) : (
                       <button
                         type="button"
                         onClick={() => setDefaultModel(m.id)}
-                        className={`text-[10px] ${isDark ? 'text-[#98A2B3] hover:text-[#B2CCFF]' : 'text-[#667085] hover:text-[#175CD3]'}`}
+                        className="text-[10px] text-[var(--text-muted)] hover:text-[var(--accent-text)]"
                       >
                         设为默认
                       </button>
@@ -248,7 +259,7 @@ export const ConfigForm: React.FC<ConfigFormProps> = ({
                     <button
                       type="button"
                       onClick={() => removeModel(m.id)}
-                      className={`text-xs ${isDark ? 'text-[#FDA29B] hover:text-red-400' : 'text-[#DC2626] hover:text-red-600'}`}
+                      className="text-xs text-[var(--danger-text)] hover:opacity-90"
                     >
                       ✕
                     </button>
@@ -257,92 +268,60 @@ export const ConfigForm: React.FC<ConfigFormProps> = ({
               ))}
             </div>
 
-            {/* 添加模型 */}
-            <div className="mt-2 flex gap-2">
+            <div className="mt-3 flex gap-2">
               <input
                 value={newModelId}
                 onChange={e => setNewModelId(e.target.value)}
-                placeholder="模型 ID"
-                className={`${inputClass} flex-1`}
-                onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); addModel(); } }}
+                placeholder="模型 id"
+                className={inputClass}
               />
               <input
                 value={newModelName}
                 onChange={e => setNewModelName(e.target.value)}
-                placeholder="显示名（可选）"
-                className={`${inputClass} flex-1`}
-                onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); addModel(); } }}
+                placeholder="显示名称(可选)"
+                className={inputClass}
               />
               <button
                 type="button"
                 onClick={addModel}
-                disabled={!newModelId.trim()}
-                className={`shrink-0 rounded-2xl border px-3 py-2 text-xs font-medium transition disabled:cursor-not-allowed ${
-                  isDark
-                    ? 'border-[#4B5B78] bg-[#1B2330] text-[#B2CCFF] disabled:border-[#2A3140] disabled:text-[#3A4458]'
-                    : 'border-[#B2CCFF] bg-[#EEF4FF] text-[#175CD3] disabled:border-[#E4E7EC] disabled:text-[#D0D5DD]'
-                }`}
+                className="shrink-0 rounded-[var(--radius-control)] border border-[var(--border-color)] bg-[var(--panel-soft)] px-3 py-2 text-xs font-medium text-[var(--text-secondary)] transition hover:bg-[var(--panel-muted)]"
               >
                 + 添加
               </button>
             </div>
           </div>
 
-          {/* 默认模型 下拉 */}
-          {models.length > 0 && (
-            <div>
-              <div className={`mb-1 text-xs font-medium ${isDark ? 'text-[#D0D5DD]' : 'text-[#344054]'}`}>默认模型</div>
-              <select
-                value={defaultModel}
-                onChange={e => setDefaultModel(e.target.value)}
-                className={inputClass}
-                aria-label="默认模型"
-                title="选择默认模型"
+          <div className="mt-4 flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleTest}
+              disabled={isTesting}
+              className="rounded-[var(--radius-control)] border border-[var(--border-color)] bg-[var(--panel-soft)] px-3 py-2 text-xs font-medium text-[var(--text-secondary)] transition hover:bg-[var(--panel-muted)] disabled:opacity-60"
+            >
+              {isTesting ? '测试中...' : '测试连接'}
+            </button>
+            {testResult && (
+              <span className={`text-xs ${testResult.ok ? 'text-[var(--success-text)]' : 'text-[var(--danger-text)]'}`}>
+                {testResult.message || (testResult.ok ? 'OK' : 'Error')}
+              </span>
+            )}
+            <div className="ml-auto flex items-center gap-2">
+              <button
+                type="button"
+                onClick={onClose}
+                className="rounded-[var(--radius-control)] border border-[var(--border-color)] bg-[var(--panel-soft)] px-3 py-2 text-xs font-medium text-[var(--text-secondary)] transition hover:bg-[var(--panel-muted)]"
               >
-                {models.map(m => <option key={m.id} value={m.id}>{m.name} ({m.id})</option>)}
-              </select>
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={handleSubmit}
+                className="rounded-[var(--radius-control)] bg-[var(--primary-bg)] px-3 py-2 text-xs font-semibold text-[var(--primary-text)] transition hover:opacity-95"
+              >
+                {isEditing ? '保存' : '创建'}
+              </button>
             </div>
-          )}
-        </div>
-
-        {/* 测试连接结果 */}
-        {testResult && (
-          <div className={`mt-3 rounded-xl px-3 py-2 text-sm ${
-            testResult.ok
-              ? isDark ? 'bg-[#123524] text-[#75E0A7]' : 'bg-[#ECFDF3] text-[#027A48]'
-              : isDark ? 'bg-[#3A1616] text-[#FDA29B]' : 'bg-[#FEF3F2] text-[#B42318]'
-          }`}>
-            {testResult.ok ? '✓ ' : '✗ '}{testResult.message}
           </div>
-        )}
-
-        {/* 操作按钮 */}
-        <div className="mt-5 flex items-center justify-between">
-          <button
-            type="button"
-            onClick={handleTest}
-            disabled={!apiKey.trim() || isTesting}
-            className={`rounded-full border px-4 py-2.5 text-sm font-medium transition disabled:cursor-not-allowed ${
-              isDark
-                ? 'border-[#2A3140] text-[#D0D5DD] hover:bg-[#1B2029] disabled:text-[#3A4458]'
-                : 'border-[#E4E7EC] text-[#344054] hover:bg-[#F9FAFB] disabled:text-[#D0D5DD]'
-            }`}
-          >
-            {isTesting ? '⏳ 测试中...' : '🔍 测试连接'}
-          </button>
-
-          <button
-            type="button"
-            onClick={handleSubmit}
-            disabled={!name.trim() || !apiKey.trim()}
-            className={`rounded-full px-5 py-2.5 text-sm font-medium transition disabled:cursor-not-allowed ${
-              isDark
-                ? 'bg-[#F3F4F6] text-[#111827] hover:bg-white disabled:bg-[#3A4458] disabled:text-[#98A2B3]'
-                : 'bg-[#111827] text-white hover:bg-[#0F172A] disabled:bg-[#D0D5DD]'
-            }`}
-          >
-            💾 保存
-          </button>
         </div>
       </div>
     </div>
