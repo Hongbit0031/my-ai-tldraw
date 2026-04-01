@@ -203,38 +203,6 @@ VITE_GEMINI_API_KEY=your_gemini_api_key_here
 
 ---
 
-## 🤝 Contributing
-
-我们欢迎所有形式的贡献！
-
-1. **Fork** 本仓库
-2. 创建特性分支 (`git checkout -b feature/amazing-feature`)
-3. 提交更改 (`git commit -m 'Add amazing feature'`)
-4. 推送到分支 (`git push origin feature/amazing-feature`)
-5. 打开 **Pull Request**
-
-> 📖 详细贡献指南请参考 [CONTRIBUTING.md](./CONTRIBUTING.md)
->
-> 📖 行为准则请参考 [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md)
-
----
-
-## � Acknowledgments
-
-本项目受到以下优秀项目的启发：
-
-- **[BananaPod](https://github.com/ZHO-ZHO-ZHO/BananaPod)** — AI 视觉智能体
-- **[LOVART](https://lovart.ai)** — AI 创意设计平台
-
----
-
-## ⭐ Star
-
-如果这个项目对你有帮助，**欢迎给我一个 Star** ⭐，谢谢！这对我真的很重要！
-
-[![Star History Chart](https://api.star-history.com/svg?repos=Paker-kk/MakingLovart&type=Date)](https://star-history.com/#Paker-kk/MakingLovart&Date)
-
----
 
 ## �📄 License
 
